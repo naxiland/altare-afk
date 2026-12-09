@@ -1,0 +1,75 @@
+# Altare AFK
+
+跨平台后台挂机工具，用于 `console.altare.gg/billing/rewards/afk`。不需要打开浏览器：程序每 30 秒发送一次心跳，会话过期时自动重新开始，并支持多账号、多浏览器凭证导入。
+
+**第一次使用请看 [GUIDE.md](GUIDE.md)**，里面有每一步的详细操作和截图说明。
+
+## 功能
+
+- **多账号**：每个账号独立心跳、状态、积分统计
+- **一键导入**：扫描 Firefox / Chrome / Edge / Brave / Chromium / Opera / Vivaldi / Safari 的已登录会话；也可粘贴任意包含 Token / Tenant ID 的文本自动解析
+- **自动反查 Tenant**：只有 Token 时调用 `GET /api/tenants` 自动补全
+- **账号资料**：显示昵称、邮箱、Discord ID、头像（来自 `GET /api/user/me`）
+- **macOS 菜单栏图标**：红绿灯状态 + 积分、打开主窗口、暂停、扫描、退出
+- **极简窗口**：只显示状态圆点和今日积分
+- **每日奖励可选自动领取**
+
+## 目录
+
+```
+core/extract_accounts.py      多浏览器 / 文本凭证提取器
+macos/Sources/*.swift         macOS 原生 App（SwiftUI）
+macos/Resources/              App 图标、菜单栏图标
+macos/build.sh                构建 Universal + Intel .app
+windows/altare_gui.pyw        Windows 跨平台 tkinter GUI
+windows/build_windows.bat     PyInstaller 打包
+.github/workflows/build.yml   GitHub Actions 多平台构建
+```
+
+## 构建
+
+### macOS（需要 Xcode 命令行工具）
+
+```bash
+./macos/build.sh
+# 产物在 dist/Altare AFK (Universal).app 和 dist/Altare AFK (Intel).app
+```
+
+### Windows
+
+```bat
+windows\build_windows.bat
+rem 产物在 windows\dist\Altare AFK.exe
+```
+
+GitHub Actions 会在 push 到 main 时自动构建两个平台的安装包并上传 Artifacts。
+
+## 工作原理
+
+- 鉴权：`Authorization: Bearer <token>`，token 即浏览器 localStorage 中的 `manhattan_token`（或 cookie `altare_session`）
+- 心跳：`POST /api/tenants/{tenant}/rewards/afk/heartbeat`，每 30 秒
+- 续期：`POST .../afk/start`，body `{}`（站点 `cap.enabled=false`，无需验证码）
+- 状态：`GET /api/tenants/{tenant}/rewards`
+- 资料：`GET /api/user/me`
+- Tenant 反查：`GET /api/tenants`
+- 响应码：`409` 已有会话视为正常；`400/404` 会话过期自动重启；`401/403` 凭证失效；`5xx/429` 指数退避
+- 必须带浏览器 UA，否则 Cloudflare 1010 拦截
+
+## macOS 权限说明
+
+“扫描浏览器”需要读取 Firefox / Chrome / Edge 等浏览器在 `~/Library/Application Support` 里的配置。macOS TCC 会默认拒绝 App 访问其他应用的数据目录，表现为“未发现账号”。
+
+解决办法：打开 **系统设置 → 隐私与安全性 → 完全磁盘访问**，把 `Altare AFK.app` 加进去并打开开关，然后重启 App。App 的错误提示里也有“权限设置”按钮可直接跳转。
+
+如果不想授权，可以直接用“粘贴导入”：在浏览器开发者工具里复制 `manhattan_token` / `altare_selected_tenant_id`，整段贴进 App 即可。
+
+## 数据位置
+
+- macOS：`~/Library/Application Support/AltareAFK/`
+- Windows：`%APPDATA%/AltareAFK/`
+
+里面是 `accounts.json`（Token 等配置）和 `app.log`（macOS）。
+
+## 许可证
+
+MIT

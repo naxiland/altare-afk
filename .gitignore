@@ -1,0 +1,21 @@
+# 构建产物
+dist/
+*.app/
+*.exe
+build/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 本地配置（含凭证）
+accounts.json
+config.json
+altare-paste.txt
+*.log
+
+# 系统
+.DS_Store
+Thumbs.db
