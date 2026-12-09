@@ -1,0 +1,35 @@
+name: Build Altare AFK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal and Intel apps
+        run: chmod +x macos/build.sh && ./macos/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS
+          path: |
+            dist/Altare AFK (Universal).app
+            dist/Altare AFK (Intel).app
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Windows exe
+        run: .\windows\build_windows.bat
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows
+          path: windows/dist/Altare AFK.exe
