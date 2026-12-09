@@ -26,6 +26,17 @@ windows/build_windows.bat     PyInstaller 打包
 .github/workflows/build.yml   GitHub Actions 多平台构建
 ```
 
+## 下载安装（不想自己编译）
+
+1. 打开 [Actions](../../actions/workflows/build.yml) 页面
+2. 点最新一次成功的 `Build Altare AFK` 运行记录
+3. 在页面底部 **Artifacts** 里下载：
+   - `macOS` — 包含 `Altare AFK (Universal).app`（Apple 芯片 + Intel 通用）和 `Altare AFK (Intel).app`
+   - `Windows` — 包含 `Altare AFK.exe`
+4. macOS 首次打开如果提示“无法验证开发者”，右键 App → 打开，或在系统设置 → 隐私与安全性里点“仍要打开”
+
+> 第一次使用请看 [GUIDE.md](GUIDE.md)，其中有从浏览器获取凭证的详细步骤。
+
 ## 构建
 
 ### macOS（需要 Xcode 命令行工具）
