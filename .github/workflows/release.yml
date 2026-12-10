@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: swiftc --version && sw_vers
+
+      - name: Build macOS apps
+        run: chmod +x macos/build.sh && ./macos/build.sh
+
+      - name: Package zips
+        run: |
+          ls -lh dist/
+          ditto -c -k --sequesterRsrc --keepParent "dist/Altare AFK (Universal).app" "dist/Altare-AFK-Universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Altare AFK (Intel).app" "dist/Altare-AFK-Intel.zip"
+
+      - name: Upload macOS assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Altare-AFK-Universal.zip
+            dist/Altare-AFK-Intel.zip
+          fail_on_unmatched_files: true
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build Windows exe
+        run: .\windows\build_windows.bat
+        shell: cmd
+
+      - name: Upload Windows asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: windows/dist/Altare AFK.exe
+          fail_on_unmatched_files: true
