@@ -44,8 +44,15 @@ EOF
 
 SOURCES=(
   "$SRC/Models.swift"
+  "$SRC/ThemeStore.swift"
   "$SRC/Engine.swift"
+  "$SRC/PanelStyle.swift"
+  "$SRC/PanelRootView.swift"
   "$SRC/ContentView.swift"
+  "$SRC/SMAppServiceProxy.swift"
+  "$SRC/BadgeRenderer.swift"
+  "$SRC/StatusBarController.swift"
+  "$SRC/SettingsView.swift"
   "$SRC/AltareAFKApp.swift"
 )
 
