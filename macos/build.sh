@@ -68,6 +68,14 @@ lipo -create -output "$OUT/altare_universal" "$OUT/altare_arm64" "$OUT/altare_x8
 make_app "$OUT/Altare AFK (Universal).app" "$OUT/altare_universal"
 make_app "$OUT/Altare AFK (Intel).app" "$OUT/altare_x86_64"
 
+# 打包为 zip，便于作为 Release 附件分发（保留 .app 目录结构）
+if command -v ditto >/dev/null 2>&1; then
+  ditto -c -k --sequesterRsrc --keepParent "$OUT/Altare AFK (Universal).app" "$OUT/Altare-AFK-Universal.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$OUT/Altare AFK (Intel).app" "$OUT/Altare-AFK-Intel.zip"
+fi
+
 echo "完成:"
 echo "  $OUT/Altare AFK (Universal).app"
 echo "  $OUT/Altare AFK (Intel).app"
+echo "  $OUT/Altare-AFK-Universal.zip"
+echo "  $OUT/Altare-AFK-Intel.zip"

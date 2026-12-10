@@ -29,12 +29,23 @@ windows/build_windows.bat     PyInstaller 打包
 
 ## 下载安装（不想自己编译）
 
+### 方式一：Releases（推荐）
+
+打开 [Releases](../../releases) 页面，下载最新版本的附件：
+
+- `Altare-AFK-Universal.zip` — Apple 芯片 + Intel 通用版
+- `Altare-AFK-Intel.zip` — Intel 专用版
+- `Altare AFK.exe` — Windows 版
+
+macOS 解压后把 App 拖进「应用程序」即可。首次打开如果提示“无法验证开发者”，右键 App → 打开，或在系统设置 → 隐私与安全性里点“仍要打开”。
+
+### 方式二：Actions 构建产物
+
 1. 打开 [Actions](../../actions/workflows/build.yml) 页面
 2. 点最新一次成功的 `Build Altare AFK` 运行记录
-3. 在页面底部 **Artifacts** 里下载：
-   - `macOS` — 包含 `Altare AFK (Universal).app`（Apple 芯片 + Intel 通用）和 `Altare AFK (Intel).app`
-   - `Windows` — 包含 `Altare AFK.exe`
-4. macOS 首次打开如果提示“无法验证开发者”，右键 App → 打开，或在系统设置 → 隐私与安全性里点“仍要打开”
+3. 在页面底部 **Artifacts** 里下载 `macOS` 或 `Windows`
+
+> Artifacts 需要登录 GitHub 才能下载，且保留 90 天；长期分发建议用 Releases。
 
 > 第一次使用请看 [GUIDE.md](GUIDE.md)，其中有从浏览器获取凭证的详细步骤。
 
