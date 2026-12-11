@@ -7,13 +7,17 @@
 ## 功能
 
 - **多账号**：每个账号独立心跳、状态、积分统计
-- **一键导入**：扫描 Firefox / Chrome / Edge / Brave / Chromium / Opera / Vivaldi / Safari 的已登录会话；也可粘贴任意包含 Token / Tenant ID 的文本自动解析
+- **一键导入**：扫描 Firefox / Chrome / Edge / Brave / Chromium / Opera / Vivaldi / Safari 的已登录会话（含新版 Safari 的 WebsiteData 存储路径）；也可粘贴任意包含 Token / Tenant ID 的文本自动解析
 - **自动反查 Tenant**：只有 Token 时调用 `GET /api/tenants` 自动补全
 - **账号资料**：显示昵称、邮箱、Discord ID、头像（来自 `GET /api/user/me`）
 - **macOS 菜单栏应用**：点图标弹出主面板，带朝上箭头，点外部收起
 - **统一主题**：浅色 / 深色 / 跟随系统，面板与设置共用一套配色
-- **设置面板内嵌**：外观、开机自启、运行开关、数据目录
+- **凭证自动同步**：每 30 分钟从浏览器重读 Token 并就地替换（设置里可关闭或手动「立即同步」）
+- **拖拽排序，悬停可删除**：账号顺序可拖动调整并持久化，鼠标悬停时出现删除按钮
+- **设置面板内嵌**：外观、开机自启、运行开关、凭证同步、数据目录
 - **每日奖励可选自动领取**
+
+版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 

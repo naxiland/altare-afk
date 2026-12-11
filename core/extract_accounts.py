@@ -75,12 +75,16 @@ def read_sqlite(path, sql):
 
 def as_text(value):
     if isinstance(value, bytes):
-        for enc in ("utf-8", "utf-16-le"):
+        # Safari 存的是 UTF-16LE，含大量 \x00；优先按此解码
+        if b"\x00" in value:
             try:
-                return value.decode(enc).strip("\x00")
+                return value.decode("utf-16-le").strip("\x00")
             except Exception:
-                continue
-        return ""
+                pass
+        try:
+            return value.decode("utf-8").strip("\x00")
+        except Exception:
+            return ""
     return (value or "").strip()
 
 
@@ -285,14 +289,40 @@ def scan_chromium(out, seen):
 # ---------------- Safari ----------------
 
 def scan_safari(out, seen):
-    roots = [
-        os.path.expanduser("~/Library/Safari"),
-        os.path.expanduser("~/Library/Containers/com.apple.Safari/Data/Library/Safari"),
-    ]
-    for root in roots:
-        ls_dir = os.path.join(root, "LocalStorage")
-        for db in glob.glob(os.path.join(ls_dir, "*.localstorage")):
-            label = "Safari-" + os.path.basename(db).split("_")[1][:12] if "_" in os.path.basename(db) else "Safari"
+    root = None
+    if SYSTEM == "darwin":
+        root = os.path.expanduser(
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData")
+
+    if root and os.path.isdir(root):
+        # 新路径: WebsiteData/Default/<hash>/<hash>/LocalStorage/localstorage.sqlite3
+        for db in glob.glob(os.path.join(root, "Default", "*", "*", "LocalStorage",
+                                         "localstorage.sqlite3")):
+            origin_file = os.path.join(os.path.dirname(os.path.dirname(db)), "origin")
+            label = "Safari"
+            if os.path.exists(origin_file):
+                # origin 是 WebKit 的混合编码二进制，直接按字节比对
+                try:
+                    raw = open(origin_file, "rb").read()
+                except Exception:
+                    raw = b""
+                if b"altare" not in raw:
+                    continue
+                label = "Safari-console" if b"console.altare.gg" in raw else "Safari-platform"
+            token = tenant = ""
+            for key, value in read_sqlite(db, "SELECT key,value FROM ItemTable"):
+                k = as_text(key).lower()
+                v = as_text(value)
+                if k == "manhattan_token" and v:
+                    token = v
+                elif k == "altare_selected_tenant_id" and v:
+                    tenant = v
+            if token:
+                uniq_append(out, seen, label, token, tenant)
+
+    # 旧路径兜底
+    for base in [os.path.expanduser("~/Library/Safari/LocalStorage")]:
+        for db in glob.glob(os.path.join(base, "*.localstorage")):
             token = tenant = ""
             for key, value in read_sqlite(db, "SELECT key,value FROM ItemTable"):
                 k = as_text(key).lower()
@@ -302,7 +332,7 @@ def scan_safari(out, seen):
                 elif k == "altare_selected_tenant_id":
                     tenant = v
             if token:
-                uniq_append(out, seen, label, token, tenant)
+                uniq_append(out, seen, "Safari", token, tenant)
 
 
 # ---------------- 粘贴文本 ----------------
@@ -357,11 +387,52 @@ def _walk_obj(obj, out, seen, label):
             _walk_obj(item, out, seen, label)
 
 
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:145.0) "
+      "Gecko/20100101 Firefox/145.0")
+API_BASE = "https://console.altare.gg"
+
+
+def resolve_tenants(token):
+    """用 token 反查该账号真实可用的 tenant；失败返回空列表"""
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(
+        API_BASE + "/api/tenants",
+        headers={"Authorization": "Bearer " + token, "User-Agent": UA,
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.load(r)
+        return [i["id"] for i in data.get("items", []) if i.get("id")]
+    except Exception:
+        return []
+
+
+def validate_and_dedupe(out):
+    """用 API 校验每个账号：替换为真实 tenant，丢掉无效项，按 tenant 去重"""
+    resolved = []
+    seen_tenants = {}
+    for item in out:
+        token = item["token"]
+        tenants = resolve_tenants(token)
+        if not tenants:
+            continue
+        for tenant in tenants:
+            if tenant in seen_tenants:
+                continue
+            seen_tenants[tenant] = token
+            resolved.append({"label": item["label"], "token": token,
+                             "tenantId": tenant})
+    return resolved
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--browsers", action="store_true")
     ap.add_argument("--text", metavar="FILE")
     ap.add_argument("--stdin", action="store_true")
+    ap.add_argument("--resolve", action="store_true",
+                    help="用 API 校验凭证并把 tenant 校正为真实值（需联网）")
     args = ap.parse_args()
 
     out, seen = [], set()
@@ -376,6 +447,9 @@ def main():
         scan_firefox(out, seen)
         scan_chromium(out, seen)
         scan_safari(out, seen)
+
+    if args.resolve and not (args.text or args.stdin):
+        out = validate_and_dedupe(out)
 
     print(json.dumps(out, ensure_ascii=False))
 

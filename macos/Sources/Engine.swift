@@ -12,6 +12,18 @@ final class Store: ObservableObject {
     @Published var logs: [String] = []
     @Published var isRunning: Bool = true
     @Published var errorMessage: String?
+    /// 上次尝试从浏览器刷新凭证的时间，避免频繁扫描磁盘
+    private var lastBrowserRefresh: [UUID: Date] = [:]
+    /// 定时同步凭证的后台任务
+    private var tokenSyncTask: Task<Void, Never>?
+    /// 是否启用自动同步（可在设置里关闭）
+    @Published var autoSyncTokens: Bool =
+        UserDefaults.standard.object(forKey: "autoSyncTokens") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoSyncTokens, forKey: "autoSyncTokens")
+            if autoSyncTokens { startTokenSync() } else { tokenSyncTask?.cancel() }
+        }
+    }
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:145.0) Gecko/20100101 Firefox/145.0"
@@ -35,7 +47,9 @@ final class Store: ObservableObject {
         if accounts.isEmpty && !FileManager.default.fileExists(atPath: accountsFile.path) {
             migrateLegacyConfig()
         }
+        dedupeAccounts()
         log("已加载 \(accounts.count) 个账号")
+        if autoSyncTokens { startTokenSync() }
         // 启动自检：确认打包的提取脚本在 App 环境下能正常运行
         let probe = runExtractor(["--browsers"])
         log("浏览器扫描自检: 发现 \(probe.count) 个账号")
@@ -114,6 +128,38 @@ final class Store: ObservableObject {
         saveAccounts()
         log("添加账号: \(acc.label.isEmpty ? acc.tenantId : acc.label)")
         if isRunning && acc.enabled { startLoop(for: acc) }
+    }
+
+    /// 拖拽排序：把账号从 source 移到 destination，并持久化
+    func moveAccount(_ id: UUID, to targetID: UUID) {
+        guard let from = accounts.firstIndex(where: { $0.id == id }),
+              let to = accounts.firstIndex(where: { $0.id == targetID }),
+              from != to else { return }
+        let item = accounts.remove(at: from)
+        accounts.insert(item, at: to)
+        saveAccounts()
+    }
+
+    /// 启动时清理同 tenant 的重复记录，保留最后添加的一条
+    func dedupeAccounts() {
+        var seen = Set<String>()
+        var stale: [UUID] = []
+        for acc in accounts.reversed() {
+            if seen.contains(acc.tenantId) { stale.append(acc.id) }
+            else { seen.insert(acc.tenantId) }
+        }
+        guard !stale.isEmpty else { return }
+        for id in stale {
+            tasks[id]?.cancel()
+            tasks.removeValue(forKey: id)
+            status.removeValue(forKey: id)
+            stateText.removeValue(forKey: id)
+            profiles.removeValue(forKey: id)
+            tenants.removeValue(forKey: id)
+        }
+        accounts.removeAll { stale.contains($0.id) }
+        saveAccounts()
+        log("清理了 \(stale.count) 条重复账号记录")
     }
 
     func removeAccount(_ id: UUID) {
@@ -242,7 +288,7 @@ final class Store: ObservableObject {
                     self.stateText[current.id] = resumeCode == 200 || resumeCode == 409 ? "运行中" : "启动失败"
                 }
 
-                let (code, _) = await self.request(current, "POST", "/afk/heartbeat")
+                let (code, data) = await self.request(current, "POST", "/afk/heartbeat")
                 var delay: UInt64 = 30
 
                 if code == 200 {
@@ -271,10 +317,18 @@ final class Store: ObservableObject {
                     self.stateText[current.id] = "已有会话"
                     self.lastBeat[current.id] = Date()
                 } else if code == 401 || code == 403 {
-                    self.stateText[current.id] = "凭证失效"
-                    delay = backoff
-                    backoff = min(backoff * 2, 300)
-                    self.log("[\(current.label)] 凭证失效 HTTP \(code)")
+                    // 403 不一定是凭证失效，服务端会给出具体业务原因
+                    if let apiError = Self.apiErrorCode(from: data) {
+                        self.stateText[current.id] = Self.friendlyReason(apiError)
+                        self.log("[\(current.label)] \(Self.friendlyReason(apiError))（\(apiError)）")
+                        delay = 300            // 业务限制，低频重试即可
+                    } else {
+                        self.stateText[current.id] = "凭证失效"
+                        self.log("[\(current.label)] 凭证失效 HTTP \(code)")
+                        self.tryRefreshFromBrowser(for: current)
+                        delay = backoff
+                        backoff = min(backoff * 2, 300)
+                    }
                 } else {
                     delay = backoff
                     backoff = min(backoff * 2, 300)
@@ -300,6 +354,46 @@ final class Store: ObservableObject {
     }
 
     // MARK: - 网络
+
+    /// token 失效时尝试从浏览器读取最新凭证（5 分钟内只尝试一次）
+    private func tryRefreshFromBrowser(for account: Account) {
+        let now = Date()
+        if let last = lastBrowserRefresh[account.id],
+           now.timeIntervalSince(last) < 300 {
+            return
+        }
+        lastBrowserRefresh[account.id] = now
+
+        let found = runExtractor(["--browsers"])
+        guard let match = found.first(where: {
+            $0.tenantId == account.tenantId && $0.token != account.token
+        }) else {
+            log("[\(account.label)] 凭证已失效，请在浏览器重新登录 console.altare.gg")
+            return
+        }
+
+        guard let idx = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        accounts[idx].token = match.token
+        saveAccounts()
+        log("[\(account.label)] 已从 \(match.label) 更新凭证")
+    }
+
+    /// 从错误响应里取出业务错误码
+    private static func apiErrorCode(from data: Data?) -> String? {
+        guard let data,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = obj["code"] as? String else { return nil }
+        return code
+    }
+
+    /// 把业务错误码翻译成界面文案
+    private static func friendlyReason(_ code: String) -> String {
+        switch code {
+        case "ECONOMY_LOCKED": return "未绑定 Discord"
+        case "FORBIDDEN": return "无权限"
+        default: return "受限（\(code)）"
+        }
+    }
 
     private func request(_ acc: Account, _ method: String, _ path: String, body: Data? = nil) async -> (Int, Data?) {
         let base = acc.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -377,6 +471,75 @@ final class Store: ObservableObject {
 
     // MARK: - 一键导入（浏览器扫描 / 粘贴文本）
 
+    /// 在后台线程执行提取脚本，避免阻塞 UI
+    nonisolated private static func scan(_ args: [String]) -> (accounts: [FFAccount], raw: String, failed: Bool) {
+        guard let script = Bundle.main.url(forResource: "extract_accounts", withExtension: "py") else {
+            return ([], "找不到提取脚本", true)
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [script.path] + args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            return ([], "无法运行提取脚本: \(error.localizedDescription)", true)
+        }
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let raw = String(data: output, encoding: .utf8) ?? ""
+        guard let found = try? JSONDecoder().decode([FFAccount].self, from: output) else {
+            return ([], raw, true)
+        }
+        return (found, raw, false)
+    }
+
+    /// 后台扫描并回到主线程
+    private func scanInBackground(_ args: [String]) async -> [FFAccount] {
+        let result = await Task.detached(priority: .utility) {
+            Store.scan(args)
+        }.value
+        if result.failed && result.accounts.isEmpty && !result.raw.isEmpty {
+            log("提取器原始输出: \(String(result.raw.prefix(800)))")
+        }
+        return result.accounts
+    }
+
+    /// 定时从浏览器同步凭证（token 没有刷新接口，只能跟随浏览器会话）
+    private func startTokenSync() {
+        tokenSyncTask?.cancel()
+        tokenSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30 * 60 * 1_000_000_000)  // 30 分钟
+                guard let self, self.autoSyncTokens, self.isRunning else { continue }
+                await self.syncTokensOnce()
+            }
+        }
+    }
+
+    /// 比对浏览器里的 token，有变化就更新
+    @discardableResult
+    func syncTokensOnce() async -> Int {
+        let found = await scanInBackground(["--browsers"])
+        guard !found.isEmpty else { return 0 }
+        var changed = 0
+        for item in found where !item.tenantId.isEmpty {
+            guard let idx = accounts.firstIndex(where: { $0.tenantId == item.tenantId }),
+                  accounts[idx].token != item.token else { continue }
+            accounts[idx].token = item.token
+            changed += 1
+            let id = accounts[idx].id
+            tasks[id]?.cancel()
+            tasks.removeValue(forKey: id)
+            if accounts[idx].enabled && isRunning { startLoop(for: accounts[idx]) }
+            log("[\(accounts[idx].label)] 已同步最新凭证")
+        }
+        if changed > 0 { saveAccounts() }
+        return changed
+    }
+
     private func runExtractor(_ args: [String]) -> [FFAccount] {
         guard let script = Bundle.main.url(forResource: "extract_accounts", withExtension: "py") else {
             errorMessage = "找不到提取脚本"
@@ -425,7 +588,7 @@ final class Store: ObservableObject {
             log("浏览器扫描：权限检查未通过")
             return
         }
-        let found = runExtractor(["--browsers"])
+        let found = runExtractor(["--browsers", "--resolve"])
         guard !found.isEmpty else {
             errorMessage = "浏览器里没有发现已登录的 Altare 账号。请确认浏览器已登录 console.altare.gg；如刚更新过 App，请重新勾选完全磁盘访问权限。也可以使用“粘贴导入”。"
             log("浏览器扫描：未发现账号")
@@ -463,24 +626,72 @@ final class Store: ObservableObject {
     private func importFound(_ found: [FFAccount], source: String) async {
         guard !found.isEmpty else { return }
         var added = 0
+        var updated = 0
+
+        // 先解析出 (tenant, token) 对
+        var resolved: [(label: String, token: String, tenant: String)] = []
         for item in found {
-            var tenants: [String] = []
-            if item.tenantId.isEmpty {
-                tenants = await discoverTenants(for: item.token)
-            } else {
-                tenants = [item.tenantId]
-            }
-            for ten in tenants {
-                if accounts.contains(where: { $0.token == item.token && $0.tenantId == ten }) { continue }
-                accounts.append(Account(label: item.label, token: item.token, tenantId: ten))
-                added += 1
+            let tenants = item.tenantId.isEmpty
+                ? await discoverTenants(for: item.token)
+                : [item.tenantId]
+            for ten in tenants where !ten.isEmpty {
+                resolved.append((item.label, item.token, ten))
             }
         }
+
+        // 以 tenant 为账号唯一标识：已有则更新凭证，避免同账号重复入库
+        for entry in resolved {
+            if let idx = accounts.firstIndex(where: { $0.tenantId == entry.tenant }) {
+                if accounts[idx].token != entry.token {
+                    accounts[idx].token = entry.token
+                    updated += 1
+                    // 换了新凭证，重启该账号的循环
+                    tasks[accounts[idx].id]?.cancel()
+                    tasks.removeValue(forKey: accounts[idx].id)
+                }
+                continue
+            }
+            accounts.append(Account(label: entry.label,
+                                    token: entry.token,
+                                    tenantId: entry.tenant))
+            added += 1
+        }
+
+        // 同一 tenant 存在多条记录时，保留最新添加的那条
+        var seenTenants = Set<String>()
+        var staleIDs: [UUID] = []
+        for acc in accounts.reversed() {
+            if seenTenants.contains(acc.tenantId) {
+                staleIDs.append(acc.id)
+            } else {
+                seenTenants.insert(acc.tenantId)
+            }
+        }
+        if !staleIDs.isEmpty {
+            for id in staleIDs {
+                tasks[id]?.cancel()
+                tasks.removeValue(forKey: id)
+                status.removeValue(forKey: id)
+                stateText.removeValue(forKey: id)
+                profiles.removeValue(forKey: id)
+                tenants.removeValue(forKey: id)
+            }
+            accounts.removeAll { staleIDs.contains($0.id) }
+            log("清理了 \(staleIDs.count) 条重复账号记录")
+        }
+
         saveAccounts()
         if isRunning {
             for acc in accounts where acc.enabled && tasks[acc.id] == nil { startLoop(for: acc) }
         }
-        log("从\(source)导入 \(added) 个新账号")
-        if added == 0 { errorMessage = "发现的账号都已存在" }
+
+        if added > 0 || updated > 0 || !staleIDs.isEmpty {
+            var parts: [String] = []
+            if added > 0 { parts.append("新增 \(added)") }
+            if updated > 0 { parts.append("更新 \(updated)") }
+            log("从\(source)\(parts.joined(separator: "，"))个账号")
+        } else {
+            errorMessage = "所有账号都已是最新，无需导入"
+        }
     }
 }

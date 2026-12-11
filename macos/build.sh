@@ -8,11 +8,14 @@ CORE="$ROOT/core/extract_accounts.py"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
+# 版本号：改这一处即可，Info.plist 与 Release 一致
+VERSION="${VERSION:-1.3.0}"
+
 make_app() {
   local APP="$1" BIN="$2"
   rm -rf "$APP"
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-  cat > "$APP/Contents/Info.plist" <<'EOF'
+  cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -23,8 +26,8 @@ make_app() {
   <key>CFBundleExecutable</key><string>AltareAFK</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>1.2</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

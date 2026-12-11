@@ -8,6 +8,7 @@ struct PanelRootView: View {
     @State private var showAdd = false
     @State private var showSettings = false
     @State private var showLogs = false
+    @State private var draggingID: UUID?
 
     private var palette: ThemePalette { theme.palette }
 
@@ -33,14 +34,21 @@ struct PanelRootView: View {
         .fixedSize(horizontal: false, vertical: true)
         .preferredColorScheme(theme.preferredColorScheme)
         .onChange(of: showSettings) { _ in
-            // 只在视图切换时通知一次，避免布局循环
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                NotificationCenter.default.post(name: .altarePanelContentChanged, object: nil)
-            }
+            requestRelayout()
+        }
+        .onChange(of: store.accounts.count) { _ in
+            requestRelayout()
         }
         .sheet(isPresented: $showPaste) { PasteImportView().environmentObject(store) }
         .sheet(isPresented: $showAdd) { AddAccountView().environmentObject(store) }
         .sheet(isPresented: $showLogs) { LogsView().environmentObject(store) }
+    }
+
+    /// 一次性通知面板重算尺寸（避免响应式循环）
+    private func requestRelayout() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            NotificationCenter.default.post(name: .altarePanelContentChanged, object: nil)
+        }
     }
 
     // MARK: - 头部卡片
@@ -113,6 +121,16 @@ struct PanelRootView: View {
                         VStack(spacing: 4) {
                             ForEach(store.accounts) { acc in
                                 AccountRowView(account: acc, palette: palette)
+                                    .opacity(draggingID == acc.id ? 0.4 : 1)
+                                    .onDrag {
+                                        draggingID = acc.id
+                                        return NSItemProvider(object: acc.id.uuidString as NSString)
+                                    }
+                                    .onDrop(of: [.text],
+                                            delegate: AccountDropDelegate(
+                                                target: acc,
+                                                store: store,
+                                                dragging: $draggingID))
                             }
                         }
                     }
@@ -208,7 +226,21 @@ struct AccountRowView: View {
 
             Spacer(minLength: 2)
 
+            discordHint
             claimBadge
+
+            if hovered {
+                Button {
+                    store.removeAccount(account.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(palette.textMuted)
+                }
+                .buttonStyle(.plain)
+                .help("删除账号")
+                .transition(.opacity)
+            }
 
             Toggle("", isOn: Binding(
                 get: { account.enabled },
@@ -227,6 +259,7 @@ struct AccountRowView: View {
         )
         .opacity(account.enabled ? 1 : 0.5)
         .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 
     private var name: String {
@@ -237,6 +270,25 @@ struct AccountRowView: View {
     private var balance: String { creditsText(store.tenants[account.id]?.creditsCents) }
     private var earned: String { creditsText(store.status[account.id]?.afk?.earnedTodayCents) }
     private var cap: String { creditsText(store.status[account.id]?.afk?.dailyCapCents) }
+    /// 需要绑定 Discord 时给出直达入口
+    @ViewBuilder
+    private var discordHint: some View {
+        if store.stateText[account.id] == "未绑定 Discord" {
+            Button {
+                if let url = URL(string: "https://console.altare.gg/profile") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Text("去绑定")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundColor(palette.accent)
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("打开 Altare 个人资料页绑定 Discord")
+        }
+    }
+
     /// 签到状态胶囊：可领取时是高亮按钮，已签到是淡色标签
     @ViewBuilder
     private var claimBadge: some View {
@@ -296,4 +348,29 @@ struct PanelHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
     }
+}
+
+/// 账号拖拽排序
+struct AccountDropDelegate: DropDelegate {
+    let target: Account
+    let store: Store
+    @Binding var dragging: UUID?
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging != target.id else { return }
+        withAnimation(.easeOut(duration: 0.15)) {
+            store.moveAccount(dragging, to: target.id)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
+
+    func dropExited(info: DropInfo) {}
 }

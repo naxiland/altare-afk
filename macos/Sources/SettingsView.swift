@@ -8,6 +8,8 @@ struct SettingsPanel: View {
     let onClose: () -> Void
 
     @State private var launchAtLogin = false
+    @State private var syncing = false
+    @State private var toast: String?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -98,6 +100,29 @@ struct SettingsPanel: View {
                           detail: store.isRunning ? "正在保持心跳" : "已暂停所有账号",
                           isOn: Binding(get: { store.isRunning },
                                         set: { store.setRunning($0) }))
+                Rectangle().fill(palette.borderHairline).frame(height: 1)
+                toggleRow("自动同步登录凭证",
+                          detail: syncDetail,
+                          isOn: Binding(get: { store.autoSyncTokens },
+                                        set: { store.autoSyncTokens = $0 }))
+                HStack {
+                    Spacer()
+                    Button(syncing ? "同步中…" : "立即同步") {
+                        guard !syncing else { return }
+                        syncing = true
+                        Task {
+                            let n = await store.syncTokensOnce()
+                            syncing = false
+                            toast = n > 0 ? "已更新 \(n) 个凭证" : "凭证已是最新"
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            toast = nil
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(syncing ? palette.textMuted : palette.accent)
+                    .disabled(syncing)
+                }
             }
             .padding(9)
         }
@@ -148,6 +173,11 @@ struct SettingsPanel: View {
                 )
         }
         .padding(.horizontal, 2)
+    }
+
+    private var syncDetail: String {
+        if let toast { return toast }
+        return store.autoSyncTokens ? "每 30 分钟从浏览器读取最新会话" : "已关闭，仅在凭证失效时尝试"
     }
 
     // MARK: - 组件

@@ -178,6 +178,8 @@ final class StatusBarController: NSObject {
               let host = panel.contentView else { return }
 
         // 只读取现有 contentView 的新尺寸，不重建视图，避免打断交互
+        host.invalidateIntrinsicContentSize()
+        host.needsLayout = true
         host.layoutSubtreeIfNeeded()
         var size = host.fittingSize
         size.width = max(240, size.width)
