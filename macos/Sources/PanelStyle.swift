@@ -80,15 +80,16 @@ struct IconPillButton: View {
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(hovered ? palette.cardHover : palette.cardFill)
+                        .animation(.easeOut(duration: 0.12), value: hovered)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .stroke(palette.borderHairline, lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 }
 

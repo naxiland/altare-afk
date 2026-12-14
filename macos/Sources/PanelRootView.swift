@@ -24,6 +24,7 @@ struct PanelRootView: View {
             } else {
                 headerCard
                 accountCard
+                if store.monitorServers { serverCard }
                 statsStrip
             }
         }
@@ -35,6 +36,9 @@ struct PanelRootView: View {
         .preferredColorScheme(theme.preferredColorScheme)
         .onChange(of: showSettings) { _ in
             requestRelayout()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .altareOpenSettings)) { _ in
+            withAnimation(.easeOut(duration: 0.16)) { showSettings = true }
         }
         .onChange(of: store.accounts.count) { _ in
             requestRelayout()
@@ -65,9 +69,11 @@ struct PanelRootView: View {
                     Text("Altare AFK")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(palette.textPrimary)
-                    Text("\(runningCount) 个账号运行中 · 自动挂机")
+                    Text(store.isRunning
+                         ? "\(runningCount) 个账号运行中 · 自动挂机"
+                         : "已暂停 · 不再发送心跳")
                         .font(.system(size: 9))
-                        .foregroundColor(palette.textMuted)
+                        .foregroundColor(store.isRunning ? palette.textMuted : .orange)
                 }
 
                 Spacer(minLength: 4)
@@ -77,11 +83,69 @@ struct PanelRootView: View {
                 }
                 IconPillButton(systemName: "power", palette: palette,
                                tint: store.isRunning ? palette.textSecondary : .orange) {
-                    store.setRunning(!store.isRunning)
+                    // 捕获点击瞬间的目标值，重复事件不会来回翻转
+                    let target = !store.isRunning
+                    store.setRunning(target)
                 }
+                .help(store.isRunning ? "暂停挂机（不再发送心跳）" : "继续挂机")
+
+                IconPillButton(systemName: "xmark", palette: palette) {
+                    NSApplication.shared.terminate(nil)
+                }
+                .help("退出 Altare AFK")
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
+        }
+    }
+
+    // MARK: - 服务器监控卡片
+
+    private var allServers: [(account: Account, snapshot: ServerSnapshot)] {
+        store.accounts.flatMap { acc in
+            (store.servers[acc.id] ?? []).map { (acc, $0) }
+        }
+    }
+
+    private var serverCard: some View {
+        SurfaceCard(palette: palette) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Text("服务器")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                    let up = allServers.filter { $0.snapshot.runtime == .running }.count
+                    Text("\(up)/\(allServers.count)")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundColor(up == allServers.count && !allServers.isEmpty
+                                         ? .green : palette.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4).fill(palette.cardHover)
+                        )
+                    Spacer(minLength: 2)
+                    TextButton("刷新", palette: palette) {
+                        Task { await store.refreshAllServers() }
+                    }
+                }
+
+                if allServers.isEmpty {
+                    Text(store.accounts.isEmpty ? "还没有账号" : "正在读取服务器…")
+                        .font(.system(size: 10))
+                        .foregroundColor(palette.textMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                } else {
+                    VStack(spacing: 4) {
+                        ForEach(allServers, id: \.snapshot.serverId) { item in
+                            ServerRowView(account: item.account,
+                                          snapshot: item.snapshot,
+                                          palette: palette)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -171,7 +235,12 @@ struct PanelRootView: View {
     }
 
     private var runningCount: Int {
-        store.accounts.filter { $0.enabled && store.stateText[$0.id] == "运行中" }.count
+        // 暂停时把「已暂停」也算作活跃账号，避免显示成 0 让人误以为出错了
+        store.accounts.filter { acc in
+            guard acc.enabled else { return false }
+            let s = store.stateText[acc.id]
+            return s == "运行中" || s == "已暂停" || s == "启动中" || s == "已有会话"
+        }.count
     }
     private var totalEarned: Int {
         store.status.values.compactMap { $0.afk?.earnedTodayCents }.reduce(0, +)
@@ -373,4 +442,112 @@ struct AccountDropDelegate: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {}
+}
+
+// MARK: - 服务器状态行
+
+struct ServerRowView: View {
+    @EnvironmentObject var store: Store
+    let account: Account
+    let snapshot: ServerSnapshot
+    let palette: ThemePalette
+    @State private var hovered = false
+
+    private var dotColor: Color {
+        switch snapshot.runtime {
+        case .running: return .green
+        case .stopped: return .orange
+        case .unreachable: return .red
+        case .checking: return .yellow
+        case .unknown: return palette.textMuted.opacity(0.5)
+        }
+    }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if !snapshot.nodeName.isEmpty { parts.append(snapshot.nodeName) }
+        if !snapshot.address.isEmpty { parts.append(snapshot.address) }
+        if snapshot.runtime == .stopped, let since = snapshot.stoppedSince {
+            let mins = Int(Date().timeIntervalSince(since) / 60)
+            parts.append(mins >= 1 ? "停了 \(mins) 分钟" : "刚停")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // 状态灯
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+                .overlay(
+                    Circle().stroke(dotColor.opacity(0.35), lineWidth: 3)
+                        .opacity(snapshot.runtime == .running ? 1 : 0)
+                )
+                .help(snapshot.runtime.label)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(snapshot.name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .lineLimit(1)
+                    Text(snapshot.runtime.label)
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundColor(dotColor)
+                }
+                Text(subtitle)
+                    .font(.system(size: 8.5))
+                    .foregroundColor(palette.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 2)
+
+            if hovered {
+                if snapshot.runtime == .running {
+                    Button {
+                        store.restartServer(accountId: account.id, serverId: snapshot.serverId)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(palette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("重启服务器")
+                } else {
+                    Button {
+                        store.startServer(accountId: account.id, serverId: snapshot.serverId)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.green)
+                    }
+                    .buttonStyle(.plain)
+                    .help("启动服务器")
+                }
+
+                Button {
+                    if let url = URL(string: "https://console.altare.gg") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(palette.textMuted)
+                }
+                .buttonStyle(.plain)
+                .help("打开 Altare 控制台")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(hovered ? palette.cardHover : Color.clear)
+        )
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
 }

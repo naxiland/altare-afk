@@ -12,6 +12,32 @@ final class Store: ObservableObject {
     @Published var logs: [String] = []
     @Published var isRunning: Bool = true
     @Published var errorMessage: String?
+
+    // MARK: - 服务器监控
+
+    /// 每台服务器的最新状态，key 为 serverId
+    @Published var servers: [UUID: [ServerSnapshot]] = [:]
+    /// 服务器监控开关
+    @Published var monitorServers: Bool =
+        UserDefaults.standard.object(forKey: "monitorServers") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(monitorServers, forKey: "monitorServers")
+            if monitorServers { startServerMonitor() } else { serverMonitorTask?.cancel() }
+        }
+    }
+    /// 探测到掉线后自动重启
+    @Published var autoRestartServers: Bool =
+        UserDefaults.standard.object(forKey: "autoRestartServers") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(autoRestartServers, forKey: "autoRestartServers") }
+    }
+    /// 探活间隔（秒）
+    @Published var serverPollSeconds: Int =
+        UserDefaults.standard.object(forKey: "serverPollSeconds") as? Int ?? 60 {
+        didSet { UserDefaults.standard.set(serverPollSeconds, forKey: "serverPollSeconds") }
+    }
+    private var serverMonitorTask: Task<Void, Never>?
+    /// 每个 serverId 上次自动拉起的时间，防止死循环重启
+    private var lastAutoStart: [String: Date] = [:]
     /// 上次尝试从浏览器刷新凭证的时间，避免频繁扫描磁盘
     private var lastBrowserRefresh: [UUID: Date] = [:]
     /// 定时同步凭证的后台任务
@@ -58,6 +84,7 @@ final class Store: ObservableObject {
         }
         errorMessage = nil
         startAll()
+        if monitorServers { startServerMonitor() }
     }
 
     // MARK: - 持久化
@@ -193,8 +220,18 @@ final class Store: ObservableObject {
     }
 
     func setRunning(_ running: Bool) {
+        // 幂等：重复事件不回滚状态
+        guard isRunning != running else { return }
         isRunning = running
         if running { startAll() } else { stopAll() }
+        // 同步每个账号的显示状态，否则副标题仍写着“运行中”，看不出暂停生效了
+        if !running {
+            for acc in accounts { stateText[acc.id] = "已暂停" }
+        } else {
+            for acc in accounts where acc.enabled {
+                if stateText[acc.id] == "已暂停" { stateText[acc.id] = "启动中" }
+            }
+        }
         log(running ? "继续全部账号" : "暂停全部账号")
     }
 
@@ -214,6 +251,317 @@ final class Store: ObservableObject {
             log("[\(acc.label)] 手动领取每日奖励: HTTP \(code)")
             await refreshStatus(acc)
         }
+    }
+
+    // MARK: - 服务器监控
+
+    /// 启动服务器监控循环
+    func startServerMonitor() {
+        serverMonitorTask?.cancel()
+        guard monitorServers else { return }
+        serverMonitorTask = Task { [weak self] in
+            guard let self else { return }
+            // 先让 AFK 主循环跑起来，避免同一瞬间抢请求
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            while !Task.isCancelled {
+                await self.refreshAllServers()
+                let interval = UInt64(max(15, self.serverPollSeconds)) * 1_000_000_000
+                try? await Task.sleep(nanoseconds: interval)
+            }
+        }
+    }
+
+    /// 刷新所有账号下的服务器列表 + 探活
+    func refreshAllServers() async {
+        let snapshot = accounts.filter { $0.enabled }
+        guard !snapshot.isEmpty else { return }
+        // 各账号并行拉取：单次列表请求可能要 30~60 秒，串行会等太久
+        await withTaskGroup(of: Void.self) { group in
+            for acc in snapshot {
+                group.addTask { @MainActor in
+                    await self.refreshServers(for: acc)
+                }
+            }
+            await group.waitForAll()
+        }
+    }
+
+    /// 拉取某账号的服务器列表并逐个探活
+    func refreshServers(for acc: Account) async {
+        var items: [ServerItem] = []
+        var lastError = ""
+        // Altare 的列表接口偶尔要 30~60 秒，重试两次，别因为一次超时就显示失败
+        for attempt in 1...3 {
+            let (code, data) = await getRaw(acc, "/api/tenants/\(acc.tenantId)/servers", timeout: 60)
+            if code == 200, let data,
+               let list = try? JSONDecoder().decode(ServersResponse.self, from: data),
+               let got = list.items {
+                items = got
+                lastError = ""
+                break
+            }
+            lastError = code == 0 ? "请求超时" : "HTTP \(code)"
+            if attempt < 3 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+        }
+        if !lastError.isEmpty {
+            log("[\(acc.label)] 服务器列表获取失败: \(lastError)")
+            return
+        }
+        // 首次拿到列表时打一条日志，方便确认监控已生效
+        if (servers[acc.id] ?? []).isEmpty {
+            log("[\(acc.label)] 发现 \(items.count) 台服务器")
+        }
+
+        var result: [ServerSnapshot] = []
+        for item in items {
+            // 复用已有快照，保留上次探测结果，避免界面闪成“未知”
+            var snap = servers[acc.id]?.first(where: { $0.serverId == item.id })
+                ?? ServerSnapshot(serverId: item.id,
+                                  name: item.name ?? "未命名",
+                                  host: "",
+                                  port: 0,
+                                  nodeName: "",
+                                  locationName: "")
+            snap.name = item.name ?? snap.name
+
+            // 拿地址（只取一次，失败就沿用旧值）
+            if snap.host.isEmpty || snap.port == 0 {
+                if let detail = await fetchDetails(acc, serverId: item.id) {
+                    snap.host = detail.host
+                    snap.port = detail.port
+                    snap.nodeName = detail.nodeName
+                    snap.locationName = detail.locationName
+                }
+            }
+            result.append(snap)
+        }
+
+        // 先发布带地址的列表，让界面立刻有内容
+        servers[acc.id] = result
+
+        // 再逐个探活（并发，快）
+        var probed: [ServerSnapshot] = []
+        for var snap in result {
+            guard !snap.host.isEmpty, snap.port > 0 else {
+                snap.runtime = .unknown
+                probed.append(snap)
+                continue
+            }
+            snap.runtime = .checking
+            probed.append(snap)
+        }
+        servers[acc.id] = probed
+
+        var final: [ServerSnapshot] = []
+        for var snap in probed {
+            guard !snap.host.isEmpty, snap.port > 0 else { final.append(snap); continue }
+            let state = await Self.probe(host: snap.host, port: snap.port)
+            snap.runtime = state
+            snap.lastChecked = Date()
+            if state == .running {
+                if snap.stoppedSince != nil {
+                    log("[\(acc.label)] \(snap.name) 已恢复在线")
+                }
+                snap.stoppedSince = nil
+            } else if state == .stopped {
+                if snap.stoppedSince == nil {
+                    snap.stoppedSince = Date()
+                    log("[\(acc.label)] \(snap.name) 检测到停止（\(snap.address)）")
+                }
+                // 自动重启：仅当探测到“端口无监听”时触发，且有冷却时间
+                if autoRestartServers, shouldAutoStart(snap.serverId) {
+                    lastAutoStart[snap.serverId] = Date()
+                    snap.lastAutoStart = Date()
+                    let ok = await powerServer(acc, serverId: snap.serverId, signal: "start")
+                    log("[\(acc.label)] \(snap.name) 掉线，自动重启\(ok ? "已发出" : "失败")")
+                    snap.runtime = ok ? .checking : .stopped
+                }
+            }
+            final.append(snap)
+        }
+        servers[acc.id] = final
+    }
+
+    /// 自动重启冷却：5 分钟内只拉一次
+    private func shouldAutoStart(_ serverId: String) -> Bool {
+        guard let last = lastAutoStart[serverId] else { return true }
+        return Date().timeIntervalSince(last) > 300
+    }
+
+    /// 通用 GET（自定义超时 + 不走缓存），返回 (状态码, 数据)
+    private func getRaw(_ acc: Account, _ path: String, timeout: TimeInterval = 20) async -> (Int, Data?) {
+        let base = acc.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: base + path) else { return (0, nil) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(acc.token)", forHTTPHeaderField: "Authorization")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        } catch {
+            return (0, nil)
+        }
+    }
+
+    /// 取服务器详情（节点地址 + 端口）
+    private func fetchDetails(_ acc: Account, serverId: String) async -> (host: String, port: Int, nodeName: String, locationName: String)? {
+        let (code, data) = await getRaw(acc, "/api/tenants/\(acc.tenantId)/servers/\(serverId)/details", timeout: 45)
+        guard code == 200, let data,
+              let d = try? JSONDecoder().decode(ServerDetails.self, from: data) else { return nil }
+        // ip 形如 "nl-ams01.altare.global:25587"
+        var host = d.node?.fqdn ?? ""
+        var port = 0
+        if let ip = d.ip, !ip.isEmpty {
+            let parts = ip.split(separator: ":")
+            if parts.count == 2 {
+                host = String(parts[0])
+                port = Int(parts[1]) ?? 0
+            } else {
+                host = ip
+            }
+        }
+        return (host, port, d.node?.name ?? "", d.location?.name ?? "")
+    }
+
+    /// 电源操作：signal 支持 start / stop / restart / kill
+    @discardableResult
+    func powerServer(_ acc: Account, serverId: String, signal: String) async -> Bool {
+        let base = acc.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/tenants/\(acc.tenantId)/servers/\(serverId)/power") else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("Bearer \(acc.token)", forHTTPHeaderField: "Authorization")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["signal": signal])
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    /// 手动启动某台服务器（界面按钮调用）
+    func startServer(accountId: UUID, serverId: String) {
+        guard let acc = accounts.first(where: { $0.id == accountId }) else { return }
+        guard let snap = servers[accountId]?.first(where: { $0.serverId == serverId }) else { return }
+        Task {
+            let ok = await powerServer(acc, serverId: serverId, signal: "start")
+            log("[\(acc.label)] 手动启动 \(snap.name): \(ok ? "已发出" : "失败")")
+            if ok {
+                // 给容器一点启动时间再探活
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                await refreshServers(for: acc)
+            }
+        }
+    }
+
+    /// 手动重启某台服务器
+    func restartServer(accountId: UUID, serverId: String) {
+        guard let acc = accounts.first(where: { $0.id == accountId }) else { return }
+        guard let snap = servers[accountId]?.first(where: { $0.serverId == serverId }) else { return }
+        Task {
+            let ok = await powerServer(acc, serverId: serverId, signal: "restart")
+            log("[\(acc.label)] 手动重启 \(snap.name): \(ok ? "已发出" : "失败")")
+            if ok {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                await refreshServers(for: acc)
+            }
+        }
+    }
+
+    /// 探活：UDP 探测（hysteria2 走 UDP，最贴近真实使用）
+    /// 关键：必须绑定物理网卡，否则 Clash 的 TUN 会把 ICMP 吞掉，导致无法区分“在听”和“没在听”
+    nonisolated static func probe(host: String, port: Int) async -> ServerRuntime {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: probeSync(host: host, port: port))
+            }
+        }
+    }
+
+    /// 枚举有 IPv4 地址的物理接口（排除 TUN、回环、桥接等虚拟接口）
+    nonisolated private static func physicalInterfaces() -> [UInt32] {
+        var out: [UInt32] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return out }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = ptr {
+            let name = String(cString: p.pointee.ifa_name)
+            if p.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_INET),
+               !name.hasPrefix("utun"), !name.hasPrefix("lo"),
+               !name.hasPrefix("gif"), !name.hasPrefix("stf"),
+               !name.hasPrefix("bridge"), !name.hasPrefix("awdl"),
+               !name.hasPrefix("llw"), !name.hasPrefix("anpi") {
+                let idx = if_nametoindex(name)
+                if idx > 0 { out.append(idx) }
+            }
+            ptr = p.pointee.ifa_next
+        }
+        return out
+    }
+
+    nonisolated private static func probeSync(host: String, port: Int) -> ServerRuntime {
+        var hints = addrinfo(ai_flags: 0, ai_family: AF_INET, ai_socktype: SOCK_DGRAM,
+                             ai_protocol: 0, ai_addrlen: 0, ai_canonname: nil,
+                             ai_addr: nil, ai_next: nil)
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let info = res else {
+            return .unreachable
+        }
+        defer { freeaddrinfo(res) }
+        var addr = sockaddr_in()
+        memcpy(&addr, info.pointee.ai_addr, MemoryLayout<sockaddr_in>.size)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+
+        // 依次尝试各物理接口；只要有一个能收到 ICMP 就足够判定
+        let candidates = physicalInterfaces()
+        var sawTimeout = false
+        var sawUnreachable = false
+
+        for iface in candidates {
+            let fd = socket(AF_INET, SOCK_DGRAM, 0)
+            if fd < 0 { continue }
+            var bound = iface
+            setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &bound,
+                       socklen_t(MemoryLayout<UInt32>.size))
+            var tv = timeval(tv_sec: 3, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            let rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc != 0 { close(fd); continue }
+
+            var payload = [UInt8](repeating: 0, count: 48)
+            let sent = send(fd, &payload, payload.count, 0)
+            if sent <= 0 { close(fd); continue }
+
+            var buf = [UInt8](repeating: 0, count: 64)
+            errno = 0
+            let n = recv(fd, &buf, buf.count, 0)
+            let e = errno
+            close(fd)
+
+            if n > 0 { return .running }
+            if e == ECONNREFUSED { return .stopped }        // 主机在，端口没人听
+            if e == EAGAIN || e == EWOULDBLOCK { sawTimeout = true; continue }
+            if e == EHOSTUNREACH || e == ENETUNREACH { sawUnreachable = true; continue }
+        }
+
+        if sawTimeout { return .running }        // QUIC 服务端不回垃圾包，超时即视为在听
+        if sawUnreachable { return .unreachable }
+        return .unknown
     }
 
     // MARK: - 循环控制
@@ -418,7 +766,7 @@ final class Store: ObservableObject {
         }
     }
 
-    private func requestRaw(_ acc: Account, _ path: String) async -> (Int, Data?) {
+    private func requestRaw(_ acc: Account, _ path: String, ignoreCache: Bool = false) async -> (Int, Data?) {
         let base = acc.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: base + path) else { return (0, nil) }
         var req = URLRequest(url: url)
@@ -427,6 +775,9 @@ final class Store: ObservableObject {
         req.setValue("Bearer \(acc.token)", forHTTPHeaderField: "Authorization")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if ignoreCache {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
@@ -436,7 +787,7 @@ final class Store: ObservableObject {
     }
 
     private func fetchProfile(_ acc: Account) async {
-        let (code, data) = await requestRaw(acc, "/api/user/me")
+        let (code, data) = await requestRaw(acc, "/api/user/me", ignoreCache: true)
         guard code == 200, let data,
               let me = try? JSONDecoder().decode(MeResponse.self, from: data),
               let user = me.user else {
@@ -507,6 +858,15 @@ final class Store: ObservableObject {
         return result.accounts
     }
 
+    /// 重新拉取所有账号的资料与状态（头像 / 昵称 / 余额 / 积分）
+    func refreshAllProfiles() async {
+        for acc in accounts where acc.enabled {
+            await fetchProfile(acc)
+            await fetchTenant(acc)
+            await refreshStatus(acc)
+        }
+    }
+
     /// 定时从浏览器同步凭证（token 没有刷新接口，只能跟随浏览器会话）
     private func startTokenSync() {
         tokenSyncTask?.cancel()
@@ -534,6 +894,7 @@ final class Store: ObservableObject {
             tasks[id]?.cancel()
             tasks.removeValue(forKey: id)
             if accounts[idx].enabled && isRunning { startLoop(for: accounts[idx]) }
+            await fetchProfile(accounts[idx])
             log("[\(accounts[idx].label)] 已同步最新凭证")
         }
         if changed > 0 { saveAccounts() }
@@ -684,6 +1045,9 @@ final class Store: ObservableObject {
         if isRunning {
             for acc in accounts where acc.enabled && tasks[acc.id] == nil { startLoop(for: acc) }
         }
+
+        // 扫描属于全量同步：头像、昵称、余额都可能变过
+        await refreshAllProfiles()
 
         if added > 0 || updated > 0 || !staleIDs.isEmpty {
             var parts: [String] = []

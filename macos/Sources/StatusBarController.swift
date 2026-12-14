@@ -3,6 +3,8 @@ import SwiftUI
 
 extension Notification.Name {
     static let altarePanelContentChanged = Notification.Name("altarePanelContentChanged")
+    /// 从右键菜单请求打开设置页
+    static let altareOpenSettings = Notification.Name("altareOpenSettings")
 }
 
 /// 带上三角的气泡形状
@@ -76,9 +78,9 @@ final class StatusBarController: NSObject {
             button.image = BadgeRenderer.menuBarImage()
             button.imagePosition = .imageOnly
             button.target = self
-            button.action = #selector(togglePanel)
-            button.sendAction(on: [.leftMouseUp])
-            button.toolTip = "Altare AFK"
+            button.action = #selector(handleClick)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "Altare AFK（右键更多）"
         }
         statusItem = item
 
@@ -87,6 +89,58 @@ final class StatusBarController: NSObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.relayout() }
         }
+    }
+
+    @objc private func handleClick() {
+        // 右键弹菜单（含退出），左键开关面板
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            showMenu()
+        } else {
+            togglePanel()
+        }
+    }
+
+    private func showMenu() {
+        closePanel()
+        guard let statusItem else { return }
+        let menu = NSMenu()
+
+        let pauseItem = NSMenuItem(
+            title: (store?.isRunning ?? true) ? "暂停挂机" : "继续挂机",
+            action: #selector(toggleRunning), keyEquivalent: "")
+        pauseItem.target = self
+        menu.addItem(pauseItem)
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 Altare AFK", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        // 用完立刻摘掉，否则左键也会弹菜单
+        statusItem.menu = nil
+    }
+
+    @objc private func toggleRunning() {
+        guard let store else { return }
+        store.setRunning(!store.isRunning)
+    }
+
+    @objc private func openSettings() {
+        showPanel()
+        NotificationCenter.default.post(name: .altareOpenSettings, object: nil)
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
     }
 
     @objc private func togglePanel() {
@@ -126,38 +180,26 @@ final class StatusBarController: NSObject {
         if panel == nil { panel = makePanel() }
         guard let panel else { return }
 
-        guard let host = hostView(arrowX: 0) else { return }
+        // 先算位置，再用最终箭头位置只创建一次内容视图，避免重复实例
+        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        var originX = buttonRect.midX - panel.frame.width / 2
+        if let screen = buttonWindow.screen {
+            let vf = screen.visibleFrame
+            originX = min(max(originX, vf.minX + 8), vf.maxX - panel.frame.width - 8)
+        }
+        let arrowX = buttonRect.midX - originX
+        arrowOffsetX = arrowX
+
+        guard let host = hostView(arrowX: arrowX) else { return }
         panel.contentView = host
+
         var size = host.fittingSize
         size.width = max(240, size.width)
         size.height = max(120, size.height)
-        panel.setContentSize(size)
 
-        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        var originX = buttonRect.midX - size.width / 2
-        if let screen = buttonWindow.screen {
-            let vf = screen.visibleFrame
-            originX = min(max(originX, vf.minX + 8), vf.maxX - size.width - 8)
-        }
         let originY = buttonRect.minY - size.height + arrowHeight * 0.5
-        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
-
-        // 用真实箭头位置重绘
-        let arrowX = buttonRect.midX - originX
-        arrowOffsetX = arrowX
-        if let host = hostView(arrowX: arrowX) {
-            panel.contentView = host
-            var s2 = host.fittingSize
-            s2.width = max(240, s2.width)
-            s2.height = max(120, s2.height)
-            if s2 != size {
-                size = s2
-                var frame = panel.frame
-                frame.origin.y = buttonRect.minY - size.height + arrowHeight * 0.5
-                frame.size = size
-                panel.setFrame(frame, display: true)
-            }
-        }
+        panel.setFrame(NSRect(x: originX, y: originY, width: size.width, height: size.height),
+                       display: true)
 
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)

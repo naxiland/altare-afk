@@ -121,6 +121,8 @@ struct AvatarBadge: View {
         if text == "运行中" || text == "已有会话" { return .green }
         if text.contains("失效") || text.contains("失败") { return .red }
         if text.contains("重试") { return .orange }
+        // 暂停 / 启动中：用一个明确的中性色，别和“异常”混淆
+        if text.contains("暂停") || text.contains("启动中") { return .orange }
         return .yellow
     }
 }

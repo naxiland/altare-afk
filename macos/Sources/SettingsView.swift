@@ -15,15 +15,9 @@ struct SettingsPanel: View {
         VStack(spacing: 8) {
             headerCard
 
-            ScrollView {
-                VStack(spacing: 8) {
-                    appearanceCard
-                    behaviorCard
-                    dataCard
-                }
-            }
-            .scrollIndicators(.never)
-
+            appearanceCard
+            behaviorCard
+            dataCard
             footer
         }
         .onAppear { launchAtLogin = (SMAppServiceProxy.status == .enabled) }
@@ -122,6 +116,39 @@ struct SettingsPanel: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(syncing ? palette.textMuted : palette.accent)
                     .disabled(syncing)
+                }
+                Rectangle().fill(palette.borderHairline).frame(height: 1)
+                toggleRow("监控服务器状态",
+                          detail: store.monitorServers
+                              ? "每 \(store.serverPollSeconds) 秒探测一次端口"
+                              : "已关闭，不显示服务器卡片",
+                          isOn: Binding(get: { store.monitorServers },
+                                        set: { store.monitorServers = $0 }))
+                if store.monitorServers {
+                    toggleRow("掉线自动重启",
+                              detail: store.autoRestartServers
+                                  ? "探测到端口无监听时自动发启动指令"
+                                  : "只显示状态，不自动操作",
+                              isOn: Binding(get: { store.autoRestartServers },
+                                            set: { store.autoRestartServers = $0 }))
+                    HStack(spacing: 6) {
+                        Text("探测间隔")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(palette.textSecondary)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { store.serverPollSeconds },
+                            set: { store.serverPollSeconds = $0 }
+                        )) {
+                            Text("30 秒").tag(30)
+                            Text("1 分钟").tag(60)
+                            Text("5 分钟").tag(300)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.mini)
+                        .frame(width: 168)
+                    }
                 }
             }
             .padding(9)
