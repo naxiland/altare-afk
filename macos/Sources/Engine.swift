@@ -6,6 +6,8 @@ final class Store: ObservableObject {
     @Published var accounts: [Account] = []
     @Published var status: [UUID: RewardStatus] = [:]
     @Published var profiles: [UUID: UserProfile] = [:]
+    /// 落盘的头像/昵称缓存：接口拉不到时用它显示，避免退回浏览器标识
+    @Published var cachedProfiles: [UUID: CachedProfile] = [:]
     @Published var tenants: [UUID: TenantInfo] = [:]
     @Published var stateText: [UUID: String] = [:]
     @Published var lastBeat: [UUID: Date] = [:]
@@ -64,10 +66,28 @@ final class Store: ObservableObject {
     private var logFile: URL {
         directory.appendingPathComponent("app.log")
     }
+    /// 本地缓存的账号资料（昵称/头像），接口拉不到时用它兜底显示
+    private var profilesCacheFile: URL {
+        directory.appendingPathComponent("profiles-cache.json")
+    }
+    /// 本地缓存的服务器列表（含地址/端口），接口 403/超时时用它兜底显示
+    private var serversCacheFile: URL {
+        directory.appendingPathComponent("servers-cache.json")
+    }
 
     init() {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         loadAccounts()
+        // 先用上次成功拿到的资料填上，避免启动时闪成浏览器标识
+        cachedProfiles = loadProfileCache()
+        for (id, cached) in cachedProfiles {
+            profiles[id] = cached.asUserProfile
+        }
+        // 服务器列表同样先用上次成功的数据，避免接口 403 时面板直接少一台
+        let cachedServers = loadServersCache()
+        for (id, list) in cachedServers where !list.isEmpty {
+            servers[id] = list
+        }
         // 只有首次运行（配置文件不存在）才迁移旧 launchd 配置；
         // 用户主动删空账号后不应再自动加回来
         if accounts.isEmpty && !FileManager.default.fileExists(atPath: accountsFile.path) {
@@ -93,6 +113,68 @@ final class Store: ObservableObject {
         guard let data = try? Data(contentsOf: accountsFile),
               let decoded = try? JSONDecoder().decode([Account].self, from: data) else { return }
         accounts = decoded
+    }
+
+    /// 读取上次成功获取的账号资料，作为接口失败时的兜底
+    private func loadProfileCache() -> [UUID: CachedProfile] {
+        guard let data = try? Data(contentsOf: profilesCacheFile),
+              let decoded = try? JSONDecoder().decode([String: CachedProfile].self, from: data) else {
+            return [:]
+        }
+        var result: [UUID: CachedProfile] = [:]
+        for (key, value) in decoded {
+            if let id = UUID(uuidString: key) { result[id] = value }
+        }
+        return result
+    }
+
+    private func saveProfileCache() {
+        var raw: [String: CachedProfile] = [:]
+        for (id, cached) in cachedProfiles where hasCachedDisplay(cached) {
+            raw[id.uuidString] = cached
+        }
+        // 已删除账号的缓存没有意义，直接丢弃
+        let alive = Set(accounts.map { $0.id })
+        raw = raw.filter { UUID(uuidString: $0.key).map(alive.contains) ?? false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(raw) {
+            try? data.write(to: profilesCacheFile, options: .atomic)
+        }
+    }
+
+    /// 读取上次成功获取的服务器列表，作为接口失败时的兜底
+    private func loadServersCache() -> [UUID: [ServerSnapshot]] {
+        guard let data = try? Data(contentsOf: serversCacheFile),
+              let decoded = try? JSONDecoder().decode([String: [ServerSnapshot]].self, from: data) else {
+            return [:]
+        }
+        var result: [UUID: [ServerSnapshot]] = [:]
+        for (key, value) in decoded {
+            if let id = UUID(uuidString: key) { result[id] = value }
+        }
+        return result
+    }
+
+    private func saveServersCache() {
+        var raw: [String: [ServerSnapshot]] = [:]
+        for (id, list) in servers where !list.isEmpty {
+            raw[id.uuidString] = list
+        }
+        let alive = Set(accounts.map { $0.id })
+        raw = raw.filter { UUID(uuidString: $0.key).map(alive.contains) ?? false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(raw) {
+            try? data.write(to: serversCacheFile, options: .atomic)
+        }
+    }
+
+    private func hasCachedDisplay(_ p: CachedProfile) -> Bool {
+        let t = p.tag ?? ""
+        let u = p.username ?? ""
+        let a = p.avatarUrl ?? ""
+        return !t.isEmpty || !u.isEmpty || !a.isEmpty
     }
 
     private func saveAccounts() {
@@ -196,7 +278,11 @@ final class Store: ObservableObject {
         status.removeValue(forKey: id)
         stateText.removeValue(forKey: id)
         lastBeat.removeValue(forKey: id)
+        cachedProfiles.removeValue(forKey: id)
+        servers.removeValue(forKey: id)
         saveAccounts()
+        saveProfileCache()
+        saveServersCache()
         log("删除账号")
     }
 
@@ -304,7 +390,11 @@ final class Store: ObservableObject {
             if attempt < 3 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
         }
         if !lastError.isEmpty {
-            log("[\(acc.label)] 服务器列表获取失败: \(lastError)")
+            log("[\(acc.label)] 服务器列表获取失败: \(lastError)（使用本地缓存显示）")
+            // 接口失败（403 设备验证 / 超时）时保留上次成功的列表，别把节点从面板抹掉
+            if let cached = servers[acc.id], !cached.isEmpty {
+                servers[acc.id] = cached
+            }
             return
         }
         // 首次拿到列表时打一条日志，方便确认监控已生效
@@ -380,6 +470,7 @@ final class Store: ObservableObject {
             final.append(snap)
         }
         servers[acc.id] = final
+        saveServersCache()
     }
 
     /// 自动重启冷却：5 分钟内只拉一次
@@ -559,9 +650,30 @@ final class Store: ObservableObject {
             if e == EHOSTUNREACH || e == ENETUNREACH { sawUnreachable = true; continue }
         }
 
-        if sawTimeout { return .running }        // QUIC 服务端不回垃圾包，超时即视为在听
+        // 超时有两种可能：服务端在听（QUIC 不回垃圾包）或整台主机被墙。
+        // 用 ICMP 区分：ping 不通 = 主机不可达；ping 通 = 端口在听。
+        if sawTimeout {
+            return icmpReachable(host: host) ? .running : .unreachable
+        }
         if sawUnreachable { return .unreachable }
         return .unknown
+    }
+
+    /// 用系统 ping 做一次 ICMP 可达性判断。
+    /// 发 3 个包：单个包在跨洋链路上有概率丢失，只发 1 个会把正常节点误判成不可达。
+    nonisolated private static func icmpReachable(host: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/sbin/ping")
+        process.arguments = ["-c", "3", "-W", "1500", host]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     // MARK: - 循环控制
@@ -791,11 +903,31 @@ final class Store: ObservableObject {
         guard code == 200, let data,
               let me = try? JSONDecoder().decode(MeResponse.self, from: data),
               let user = me.user else {
-            log("[\(acc.label)] 资料获取失败 HTTP \(code)")
+            log("[\(acc.label)] 资料获取失败 HTTP \(code)（使用本地缓存显示）")
+            // 用缓存兜底：即使本次没拉到，也保留上次成功的昵称/头像
+            if let cached = cachedProfiles[acc.id] {
+                profiles[acc.id] = cached.asUserProfile
+            }
             return
         }
-        profiles[acc.id] = user
+        // 拿到有效资料才覆盖缓存，防止空响应把旧资料冲掉
+        if hasProfileDisplay(user) {
+            profiles[acc.id] = user
+            cachedProfiles[acc.id] = CachedProfile(from: user)
+            saveProfileCache()
+        } else if let cached = cachedProfiles[acc.id] {
+            profiles[acc.id] = cached.asUserProfile
+        } else {
+            profiles[acc.id] = user
+        }
         log("[\(accountLabel(acc))] 资料: \(user.tag ?? user.username ?? user.email ?? user.id ?? "")")
+    }
+
+    private func hasProfileDisplay(_ p: UserProfile) -> Bool {
+        let t = p.tag ?? ""
+        let u = p.username ?? ""
+        let a = p.avatarUrl ?? ""
+        return !t.isEmpty || !u.isEmpty || !a.isEmpty
     }
 
     private func fetchTenant(_ acc: Account) async {

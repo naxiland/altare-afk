@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Altare AFK 多账号挂机 — Windows / 跨平台 tkinter 版。"""
+"""Altare AFK 多账号挂机 — Windows / 跨平台 tkinter 版。
+
+功能与 macOS 版对齐：
+- 账号头像 / 昵称（接口拉不到时用本地缓存兜底）
+- 服务器监控：运行中 / 已停止 / 不可达，一键启动、重启
+- 掉线自动重启（可选）
+"""
+import base64
+import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,16 +23,25 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    from PIL import Image, ImageTk
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
 BASE = "https://console.altare.gg"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) Gecko/20100101 Firefox/145.0"
 APPDIR = os.path.join(os.getenv("APPDATA", os.path.expanduser("~")), "AltareAFK")
 ACCOUNTS_FILE = os.path.join(APPDIR, "accounts.json")
+PROFILES_CACHE_FILE = os.path.join(APPDIR, "profiles-cache.json")
+SERVERS_CACHE_FILE = os.path.join(APPDIR, "servers-cache.json")
+SETTINGS_FILE = os.path.join(APPDIR, "settings.json")
 CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "extract_accounts.py")
 if not os.path.exists(CORE):
     CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extract_accounts.py")
 
 
-def api(acc, method, path, body=None, raw=False):
+def api(acc, method, path, body=None, raw=False, timeout=20):
     url = (BASE if raw else BASE + "/api/tenants/" + acc["tenantId"] + "/rewards") + path
     data = None
     headers = {"Authorization": "Bearer " + acc["token"], "User-Agent": UA,
@@ -33,7 +51,7 @@ def api(acc, method, path, body=None, raw=False):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             payload = r.read().decode("utf-8", "replace")
             return r.status, (json.loads(payload) if payload else {})
     except urllib.error.HTTPError as e:
@@ -68,26 +86,227 @@ def save_accounts(accounts):
         json.dump(accounts, f, ensure_ascii=False, indent=2)
 
 
+def load_profile_cache():
+    """读取上次成功获取的账号资料，接口失败时用来兜底显示。"""
+    try:
+        with open(PROFILES_CACHE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_profile_cache(cache):
+    os.makedirs(APPDIR, exist_ok=True)
+    try:
+        with open(PROFILES_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def load_servers_cache():
+    """读取上次成功获取的服务器列表，接口 403/超时时用来兜底显示。"""
+    try:
+        with open(SERVERS_CACHE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_servers_cache(cache):
+    os.makedirs(APPDIR, exist_ok=True)
+    try:
+        with open(SERVERS_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def has_display_data(profile):
+    if not isinstance(profile, dict):
+        return False
+    return any(str(profile.get(k) or "").strip() for k in ("tag", "username", "avatarUrl"))
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(settings):
+    os.makedirs(APPDIR, exist_ok=True)
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+# MARK: - 服务器
+
+def fetch_servers(acc):
+    """拉取账号下的服务器列表。Altare 列表接口偶尔很慢，给 60 秒。"""
+    code, data = api(acc, "GET", "/api/tenants/%s/servers" % acc["tenantId"],
+                     raw=True, timeout=60)
+    if code == 200:
+        return data.get("items", []) or []
+    return None
+
+
+def fetch_server_details(acc, server_id):
+    code, data = api(acc, "GET", "/api/tenants/%s/servers/%s/details" % (acc["tenantId"], server_id),
+                     raw=True, timeout=45)
+    if code != 200:
+        return None
+    node = data.get("node") or {}
+    host = node.get("fqdn") or ""
+    port = 0
+    ip = data.get("ip") or ""
+    if ":" in ip:
+        h, p = ip.rsplit(":", 1)
+        host = h
+        try:
+            port = int(p)
+        except Exception:
+            port = 0
+    return {"host": host, "port": port, "node": node.get("name", "")}
+
+
+def power_server(acc, server_id, signal):
+    code, _ = api(acc, "POST", "/api/tenants/%s/servers/%s/power" % (acc["tenantId"], server_id),
+                  {"signal": signal}, raw=True, timeout=30)
+    return code == 200
+
+
+def local_ipv4_addresses():
+    """枚举本机 IPv4 地址，排除回环和 fake-ip（198.18.0.0/15）段。
+
+    Clash 等代理开启 TUN 时，默认路由指向虚拟网卡，ICMP 回包会被 TUN 吞掉，
+    探测结果全是“超时”。把 socket 绑定到物理网卡的真实地址就能绕过。
+    """
+    result = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = info[4][0]
+            if addr.startswith("127."):
+                continue
+            if addr.startswith("198.18.") or addr.startswith("198.19."):
+                continue
+            if addr not in result:
+                result.append(addr)
+    except Exception:
+        pass
+    return result
+
+
+def icmp_reachable(host):
+    """用系统 ping 做一次 ICMP 可达性判断。发 3 个包，避免单包丢失误判。"""
+    try:
+        if os.name == "nt":
+            cmd = ["ping", "-n", "3", "-w", "1500", host]
+        else:
+            cmd = ["ping", "-c", "3", "-W", "2", host]
+        r = subprocess.run(cmd, capture_output=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def probe_server(host, port, timeout=3):
+    """UDP 探测：收到 ICMP 端口不可达 → 已停止；无回包 → 在听（QUIC 不回垃圾包）。"""
+    if not host or not port:
+        return "unknown"
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception:
+        return "unreachable"
+
+    saw_timeout = False
+    for bind_ip in (local_ipv4_addresses() or [None]):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            if bind_ip:
+                s.bind((bind_ip, 0))
+            s.connect((ip, port))
+            s.send(b"\x00" * 48)
+            try:
+                s.recv(64)
+                return "running"
+            except socket.timeout:
+                saw_timeout = True
+                continue
+            except ConnectionResetError:
+                return "stopped"
+            except OSError as e:
+                if getattr(e, "errno", None) in (10054, 61):
+                    return "stopped"
+                continue
+        except Exception:
+            continue
+        finally:
+            s.close()
+    if saw_timeout:
+        # 超时有两种可能：服务端在听（QUIC 不回垃圾包）或整台主机被墙。
+        # 用 ICMP 区分：ping 不通 = 主机不可达；ping 通 = 端口在听。
+        return "running" if icmp_reachable(host) else "unreachable"
+    return "unreachable"
+
+
+def decode_avatar(uri, size):
+    """把 data:image/...;base64 头像解成 PhotoImage；失败或没装 Pillow 返回 None。"""
+    if not uri or not HAS_PIL or "," not in uri:
+        return None
+    try:
+        raw = base64.b64decode(uri.split(",", 1)[1])
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        img = img.resize((size, size))
+        return ImageTk.PhotoImage(img)
+    except Exception:
+        return None
+
+
+RUNTIME_LABEL = {"running": "运行中", "stopped": "已停止", "unreachable": "不可达",
+                 "unknown": "未知", "checking": "探测中"}
+RUNTIME_COLOR = {"running": "#2e7d32", "stopped": "#ef6c00", "unreachable": "#c62828",
+                 "unknown": "#999999", "checking": "#b8860b"}
+
+
 class App:
     def __init__(self, root):
         self.root = root
         root.title("Altare AFK")
-        root.geometry("760x520")
+        root.geometry("820x640")
         self.accounts = load_accounts()
+        self.profile_cache = load_profile_cache()
+        self.servers_cache = load_servers_cache()
+        self.settings = load_settings()
+        self.monitor_servers = bool(self.settings.get("monitorServers", True))
+        self.auto_restart_servers = bool(self.settings.get("autoRestartServers", False))
         self.state = {}
         self.status = {}
         self.profiles = {}
         self.tenants = {}
         self.events = {}
+        self.servers = {}          # acc_id -> [server snapshot]
         self.running = True
         self.paused = False
+        self._avatar_refs = []
+        self._servers_refreshing = False
 
         top = ttk.Frame(root, padding=10)
         top.pack(fill="x")
         ttk.Label(top, text="Altare AFK", font=("Segoe UI", 15, "bold")).pack(side="left")
         self.summary = ttk.Label(top, text="", foreground="#666")
         self.summary.pack(side="left", padx=12)
-        ttk.Button(top, text="暂停/继续", command=self.toggle_pause).pack(side="right")
+        ttk.Button(top, text="设置", command=self.open_settings).pack(side="right")
+        ttk.Button(top, text="暂停/继续", command=self.toggle_pause).pack(side="right", padx=4)
 
         bar = ttk.Frame(root, padding=(10, 0))
         bar.pack(fill="x")
@@ -110,45 +329,195 @@ class App:
         for acc in self.accounts:
             if acc.get("enabled", True):
                 self.start_loop(acc)
+        if self.monitor_servers:
+            self.start_server_monitor()
+
+    # MARK: - 渲染
 
     def render(self):
         for w in self.frame.winfo_children():
             w.destroy()
+        self._avatar_refs = []
+
         if not self.accounts:
             ttk.Label(self.frame, text="还没有账号。点“扫描浏览器”或“粘贴导入”。").pack(pady=30)
             return
+
+        # 账号卡片
+        acc_card = ttk.Frame(self.frame)
+        acc_card.pack(fill="x", pady=(0, 8))
+        head = ttk.Frame(acc_card)
+        head.pack(fill="x", pady=(0, 4))
+        ttk.Label(head, text="账号 %d" % len(self.accounts),
+                  font=("Segoe UI", 10, "bold")).pack(side="left")
+
         for acc in self.accounts:
-            row = ttk.Frame(self.frame, padding=6, relief="groove")
-            row.pack(fill="x", pady=3)
-            state = self.state.get(acc["id"], "待启动")
-            color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00",
-                     "今日已满": "#888"}.get(state, "#999")
-            dot = tk.Canvas(row, width=14, height=14, highlightthickness=0)
-            dot.create_oval(2, 2, 12, 12, fill=color, outline=color)
-            dot.pack(side="left", padx=6)
-            info = ttk.Frame(row)
-            info.pack(side="left", fill="x", expand=True)
-            p = self.profiles.get(acc["id"], {})
-            name = (p.get("tag") or p.get("username") or p.get("email")
-                    or acc.get("label") or acc["tenantId"][:8])
-            ttk.Label(info, text=name, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-            detail = []
-            if p.get("email"):
-                detail.append(p["email"])
-            if p.get("discordId"):
-                detail.append("Discord: " + p["discordId"])
-            st = self.status.get(acc["id"], {})
-            t = self.tenants.get(acc["id"], {})
-            if t:
-                detail.append("余额 %.2f bolts" % (t.get("creditsCents", 0) / 100.0))
-            if st:
-                detail.append("今日 AFK %.2f / 上限 %.2f" % (
-                    st.get("afk", {}).get("earnedTodayCents", 0) / 100.0,
-                    st.get("afk", {}).get("dailyCapCents", 0) / 100.0))
-            detail.append(state)
-            ttk.Label(info, text="  |  ".join(detail), foreground="#666").pack(anchor="w")
-            ttk.Button(row, text="删除", width=6,
-                       command=lambda a=acc: self.remove(a)).pack(side="right", padx=2)
+            self._render_account_row(acc_card, acc)
+
+        # 服务器卡片
+        if self.monitor_servers:
+            srv_card = ttk.Frame(self.frame)
+            srv_card.pack(fill="x", pady=(0, 8))
+            total = sum(len(v) for v in self.servers.values())
+            up = sum(1 for v in self.servers.values() for s in v if s.get("runtime") == "running")
+            shead = ttk.Frame(srv_card)
+            shead.pack(fill="x", pady=(0, 4))
+            ttk.Label(shead, text="服务器 %d/%d" % (up, total),
+                      font=("Segoe UI", 10, "bold")).pack(side="left")
+            ttk.Button(shead, text="刷新", width=6,
+                       command=self.refresh_servers).pack(side="right")
+
+            any_row = False
+            for acc in self.accounts:
+                snaps = self.servers.get(acc["id"]) or self.servers_cache.get(acc["id"], [])
+                for snap in snaps:
+                    any_row = True
+                    self._render_server_row(srv_card, acc, snap)
+            if not any_row:
+                ttk.Label(srv_card, text="正在读取服务器…", foreground="#888").pack(pady=10)
+
+    def _render_account_row(self, parent, acc):
+        row = ttk.Frame(parent, padding=(6, 5))
+        row.pack(fill="x", pady=2)
+        state = self.state.get(acc["id"], "待启动")
+        color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00",
+                 "今日已满": "#888", "已暂停": "#ef6c00", "启动中": "#ef6c00"}.get(state, "#999")
+
+        p = self.profiles.get(acc["id"]) or self.profile_cache.get(acc["id"], {})
+        name = (p.get("tag") or p.get("username") or p.get("email")
+                or acc.get("label") or acc["tenantId"][:8])
+
+        # 头像：有图用图，没图用首字母；右下角状态点
+        avatar = tk.Canvas(row, width=38, height=38, highlightthickness=0)
+        avatar.pack(side="left", padx=(2, 8))
+        photo = decode_avatar(p.get("avatarUrl"), 32)
+        if photo is not None:
+            self._avatar_refs.append(photo)
+            avatar.create_image(19, 19, image=photo)
+        else:
+            avatar.create_oval(3, 3, 35, 35, fill="#3a3f4b", outline="")
+            initial = (name[:1] or "?").upper()
+            avatar.create_text(19, 19, text=initial, fill="#e6e6e6",
+                               font=("Segoe UI", 12, "bold"))
+        avatar.create_oval(25, 25, 37, 37, fill=color, outline="#ffffff", width=2)
+
+        info = ttk.Frame(row)
+        info.pack(side="left", fill="x", expand=True)
+        ttk.Label(info, text=name, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        detail = []
+        st = self.status.get(acc["id"], {})
+        t = self.tenants.get(acc["id"], {})
+        if t:
+            detail.append("余额 %.2f bolts" % (t.get("creditsCents", 0) / 100.0))
+        afk = st.get("afk", {}) if st else {}
+        if afk:
+            detail.append("今日 %.2f / %.2f" % (
+                afk.get("earnedTodayCents", 0) / 100.0,
+                afk.get("dailyCapCents", 0) / 100.0))
+        detail.append(state)
+        ttk.Label(info, text="   ".join(detail), foreground="#777").pack(anchor="w")
+
+        ttk.Button(row, text="删除", width=5,
+                   command=lambda a=acc: self.remove(a)).pack(side="right", padx=(2, 0))
+        ttk.Button(row, text="签到", width=5,
+                   command=lambda a=acc: self.claim_now(a)).pack(side="right", padx=2)
+
+    def _render_server_row(self, parent, acc, snap):
+        runtime = snap.get("runtime", "unknown")
+        color = RUNTIME_COLOR.get(runtime, "#999")
+        row = ttk.Frame(parent, padding=(6, 5))
+        row.pack(fill="x", pady=2)
+
+        badge = tk.Canvas(row, width=38, height=38, highlightthickness=0)
+        badge.pack(side="left", padx=(2, 8))
+        badge.create_oval(3, 3, 35, 35, fill="#2a2f3a", outline="")
+        badge.create_oval(14, 14, 24, 24, fill=color, outline="")
+
+        info = ttk.Frame(row)
+        info.pack(side="left", fill="x", expand=True)
+        ttk.Label(info, text=snap.get("name") or "未命名",
+                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        parts = []
+        if snap.get("node"):
+            parts.append(snap["node"])
+        if snap.get("host"):
+            parts.append("%s:%s" % (snap["host"], snap.get("port", 0)))
+        parts.append(RUNTIME_LABEL.get(runtime, runtime))
+        ttk.Label(info, text=" · ".join(parts), foreground="#777").pack(anchor="w")
+
+        if runtime == "running":
+            ttk.Button(row, text="重启", width=5,
+                       command=lambda a=acc, s=snap: self.power_server_action(a, s, "restart")
+                       ).pack(side="right", padx=2)
+        else:
+            ttk.Button(row, text="启动", width=5,
+                       command=lambda a=acc, s=snap: self.power_server_action(a, s, "start")
+                       ).pack(side="right", padx=2)
+
+    # MARK: - 服务器操作
+
+    def start_server_monitor(self):
+        def loop():
+            while self.running:
+                try:
+                    self.refresh_servers_worker()
+                except Exception:
+                    pass
+                time.sleep(60)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def refresh_servers(self):
+        threading.Thread(target=self._refresh_then_render, daemon=True).start()
+
+    def _refresh_then_render(self):
+        self.refresh_servers_worker()
+        self.root.after(0, self.render)
+
+    def refresh_servers_worker(self):
+        if self._servers_refreshing:
+            return
+        self._servers_refreshing = True
+        try:
+            for acc in list(self.accounts):
+                items = fetch_servers(acc)
+                if items is None:
+                    # 接口失败（403 设备验证 / 超时）：保留上次成功的列表
+                    if not self.servers.get(acc["id"]) and self.servers_cache.get(acc["id"]):
+                        self.servers[acc["id"]] = self.servers_cache[acc["id"]]
+                    continue
+                snaps = []
+                for item in items:
+                    snap = {"id": item.get("id"), "name": item.get("name"),
+                            "shortId": item.get("shortId")}
+                    details = fetch_server_details(acc, item.get("id"))
+                    if details:
+                        snap.update(details)
+                    else:
+                        snap.setdefault("host", "")
+                        snap.setdefault("port", 0)
+                        snap.setdefault("node", "")
+                    runtime = probe_server(snap.get("host", ""), snap.get("port", 0))
+                    snap["runtime"] = runtime
+                    snaps.append(snap)
+                    if self.auto_restart_servers and runtime == "stopped":
+                        ok = power_server(acc, item.get("id"), "start")
+                        if ok:
+                            snap["runtime"] = "checking"
+                self.servers[acc["id"]] = snaps
+                self.servers_cache[acc["id"]] = snaps
+                save_servers_cache(self.servers_cache)
+        finally:
+            self._servers_refreshing = False
+
+    def power_server_action(self, acc, snap, signal):
+        def work():
+            ok = power_server(acc, snap.get("id"), signal)
+            if ok:
+                time.sleep(5)
+            self.root.after(0, self.refresh_servers)
+        threading.Thread(target=work, daemon=True).start()
+
+    # MARK: - 心跳循环
 
     def tick(self):
         n = sum(1 for a in self.accounts if a.get("enabled", True))
@@ -163,7 +532,6 @@ class App:
 
         def worker():
             self.state[acc["id"]] = "待启动"
-            # 账号多时错峰启动，避免同一秒发出上百个请求
             if len(self.accounts) > 8:
                 try:
                     index = next(i for i, a in enumerate(self.accounts)
@@ -175,7 +543,13 @@ class App:
                 return
             code, data = api(acc, "GET", "/api/user/me", raw=True)
             if code == 200:
-                self.profiles[acc["id"]] = data.get("user", {})
+                user = data.get("user", {}) or {}
+                self.profiles[acc["id"]] = user
+                if has_display_data(user):
+                    self.profile_cache[acc["id"]] = user
+                    save_profile_cache(self.profile_cache)
+            elif self.profile_cache.get(acc["id"]):
+                self.profiles[acc["id"]] = self.profile_cache[acc["id"]]
             c, d = api(acc, "GET", "/api/tenants", raw=True)
             if c == 200:
                 self.tenants[acc["id"]] = next(
@@ -241,6 +615,8 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # MARK: - 账号管理
+
     def apply_found(self, found, source):
         added = 0
         for item in found:
@@ -302,8 +678,19 @@ class App:
             self.accounts.remove(acc)
             if acc["id"] in self.events:
                 self.events[acc["id"]].set()
+        self.profile_cache.pop(acc.get("id"), None)
+        self.servers.pop(acc.get("id"), None)
+        self.servers_cache.pop(acc.get("id"), None)
+        save_servers_cache(self.servers_cache)
         save_accounts(self.accounts)
+        save_profile_cache(self.profile_cache)
         self.render()
+
+    def claim_now(self, acc):
+        def work():
+            api(acc, "POST", "/claim")
+            self.root.after(0, self.refresh_all)
+        threading.Thread(target=work, daemon=True).start()
 
     def refresh_all(self):
         for acc in self.accounts:
@@ -312,7 +699,13 @@ class App:
                 self.status[acc["id"]] = d
             c, d = api(acc, "GET", "/api/user/me", raw=True)
             if c == 200:
-                self.profiles[acc["id"]] = d.get("user", {})
+                user = d.get("user", {}) or {}
+                self.profiles[acc["id"]] = user
+                if has_display_data(user):
+                    self.profile_cache[acc["id"]] = user
+                    save_profile_cache(self.profile_cache)
+            elif self.profile_cache.get(acc["id"]):
+                self.profiles[acc["id"]] = self.profile_cache[acc["id"]]
             c, d = api(acc, "GET", "/api/tenants", raw=True)
             if c == 200:
                 self.tenants[acc["id"]] = next(
@@ -322,6 +715,27 @@ class App:
     def toggle_pause(self):
         self.paused = not self.paused
         messagebox.showinfo("Altare AFK", "已暂停" if self.paused else "已继续")
+
+    def open_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("设置")
+        win.geometry("360x220")
+        monitor = tk.BooleanVar(value=self.monitor_servers)
+        auto = tk.BooleanVar(value=self.auto_restart_servers)
+
+        ttk.Checkbutton(win, text="监控服务器状态", variable=monitor).pack(anchor="w", padx=14, pady=(14, 4))
+        ttk.Checkbutton(win, text="掉线自动重启", variable=auto).pack(anchor="w", padx=14, pady=4)
+
+        def save():
+            self.monitor_servers = monitor.get()
+            self.auto_restart_servers = auto.get()
+            self.settings["monitorServers"] = self.monitor_servers
+            self.settings["autoRestartServers"] = self.auto_restart_servers
+            save_settings(self.settings)
+            win.destroy()
+            self.render()
+
+        ttk.Button(win, text="保存", command=save).pack(pady=12)
 
 
 if __name__ == "__main__":

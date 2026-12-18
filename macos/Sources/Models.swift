@@ -52,6 +52,37 @@ struct UserProfile: Codable {
     let avatarUrl: String?
 }
 
+/// 本地缓存的账号资料（头像、昵称、邮箱）。
+/// 接口偶尔拉不到（限流、超时、403）时用它兜底，避免面板退回浏览器标识。
+struct CachedProfile: Codable {
+    var tag: String?
+    var username: String?
+    var email: String?
+    var avatarUrl: String?
+    var updatedAt: Date = Date()
+
+    init(from user: UserProfile) {
+        self.tag = user.tag
+        self.username = user.username
+        self.email = user.email
+        self.avatarUrl = user.avatarUrl
+    }
+
+    /// 只有真的拿到昵称或头像才值得落盘，避免把空资料覆盖掉旧缓存
+    var hasDisplayData: Bool {
+        if let t = tag, !t.isEmpty { return true }
+        if let u = username, !u.isEmpty { return true }
+        if let a = avatarUrl, !a.isEmpty { return true }
+        return false
+    }
+
+    var asUserProfile: UserProfile {
+        UserProfile(id: nil, email: email, username: username,
+                    discriminator: nil, tag: tag, discordId: nil,
+                    googleId: nil, avatarUrl: avatarUrl)
+    }
+}
+
 struct MeResponse: Codable {
     let user: UserProfile?
 }
@@ -108,7 +139,7 @@ struct ServerDetails: Codable {
 }
 
 /// 运行时状态：优先用 TCP/UDP 探活的结果
-enum ServerRuntime: Equatable {
+enum ServerRuntime: String, Codable, Equatable {
     case unknown          // 还没探测
     case checking         // 正在探测
     case running          // 端口在听，节点可用
@@ -127,7 +158,7 @@ enum ServerRuntime: Equatable {
 }
 
 /// 一台服务器的完整监控快照
-struct ServerSnapshot: Equatable {
+struct ServerSnapshot: Equatable, Codable {
     var serverId: String
     var name: String
     var host: String

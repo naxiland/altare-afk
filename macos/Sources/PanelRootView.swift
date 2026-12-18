@@ -146,6 +146,7 @@ struct PanelRootView: View {
                     }
                 }
             }
+            .padding(8)
         }
     }
 
@@ -476,15 +477,21 @@ struct ServerRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            // 状态灯
-            Circle()
-                .fill(dotColor)
-                .frame(width: 7, height: 7)
-                .overlay(
-                    Circle().stroke(dotColor.opacity(0.35), lineWidth: 3)
-                        .opacity(snapshot.runtime == .running ? 1 : 0)
-                )
-                .help(snapshot.runtime.label)
+            // 状态徽标：与账号行的头像同尺寸（28），保证两块卡片的文字左边缘对齐
+            ZStack {
+                Circle()
+                    .fill(dotColor.opacity(0.18))
+                    .frame(width: 28, height: 28)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 9, height: 9)
+                    .overlay(
+                        Circle().stroke(dotColor.opacity(0.35), lineWidth: 3)
+                            .opacity(snapshot.runtime == .running ? 1 : 0)
+                    )
+            }
+            .frame(width: 34, height: 34)
+            .help(snapshot.runtime.label)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {

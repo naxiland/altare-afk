@@ -9,7 +9,7 @@
 - **多账号**：每个账号独立心跳、状态、积分统计
 - **一键导入**：扫描 Firefox / Chrome / Edge / Brave / Chromium / Opera / Vivaldi / Safari 的已登录会话（含新版 Safari 的 WebsiteData 存储路径）；也可粘贴任意包含 Token / Tenant ID 的文本自动解析
 - **自动反查 Tenant**：只有 Token 时调用 `GET /api/tenants` 自动补全
-- **账号资料**：显示昵称、邮箱、Discord ID、头像（来自 `GET /api/user/me`）
+- **账号资料**：显示昵称、邮箱、Discord ID、头像（来自 `GET /api/user/me`）；抓到的资料会存到本地 `profiles-cache.json`，接口暂时失败时用缓存兜底显示
 - **macOS 菜单栏应用**：点图标弹出主面板，带朝上箭头，点外部收起
 - **统一主题**：浅色 / 深色 / 跟随系统，面板与设置共用一套配色
 - **凭证自动同步**：每 30 分钟从浏览器重读 Token 并就地替换（设置里可关闭或手动「立即同步」）

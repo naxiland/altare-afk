@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-python -m pip install --upgrade pyinstaller
+python -m pip install --upgrade pyinstaller pillow
 python -m PyInstaller --noconfirm --onefile --windowed ^
   --name "Altare AFK" ^
   --add-data "..\core\extract_accounts.py;core" ^

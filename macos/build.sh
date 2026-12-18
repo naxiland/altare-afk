@@ -9,7 +9,7 @@ OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
 # 版本号：改这一处即可，Info.plist 与 Release 一致
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-1.5.0}"
 
 make_app() {
   local APP="$1" BIN="$2"
