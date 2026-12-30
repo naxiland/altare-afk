@@ -451,7 +451,11 @@ def main():
     if args.resolve and not (args.text or args.stdin):
         out = validate_and_dedupe(out)
 
-    print(json.dumps(out, ensure_ascii=False))
+    payload = json.dumps(out, ensure_ascii=False)
+    try:
+        sys.stdout.buffer.write(payload.encode("utf-8"))
+    except Exception:
+        print(payload)
 
 
 if __name__ == "__main__":

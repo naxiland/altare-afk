@@ -40,6 +40,10 @@ CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "extract
 if not os.path.exists(CORE):
     CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extract_accounts.py")
 
+EXTRACT_FLAG = "--altare-extract"
+CONSOLE_SNIPPET = ("copy(JSON.stringify({token:localStorage.getItem('manhattan_token'),"
+                   "tenantId:localStorage.getItem('altare_selected_tenant_id')}))")
+
 
 def api(acc, method, path, body=None, raw=False, timeout=20):
     url = (BASE if raw else BASE + "/api/tenants/" + acc["tenantId"] + "/rewards") + path
@@ -210,9 +214,11 @@ def icmp_reachable(host):
     try:
         if os.name == "nt":
             cmd = ["ping", "-n", "3", "-w", "1500", host]
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW}
         else:
             cmd = ["ping", "-c", "3", "-W", "2", host]
-        r = subprocess.run(cmd, capture_output=True, timeout=5)
+            kw = {}
+        r = subprocess.run(cmd, capture_output=True, timeout=5, **kw)
         return r.returncode == 0
     except Exception:
         return False
@@ -299,6 +305,7 @@ class App:
         self.paused = False
         self._avatar_refs = []
         self._servers_refreshing = False
+        self._busy = False
 
         top = ttk.Frame(root, padding=10)
         top.pack(fill="x")
@@ -306,14 +313,20 @@ class App:
         self.summary = ttk.Label(top, text="", foreground="#666")
         self.summary.pack(side="left", padx=12)
         ttk.Button(top, text="设置", command=self.open_settings).pack(side="right")
-        ttk.Button(top, text="暂停/继续", command=self.toggle_pause).pack(side="right", padx=4)
+        self.btn_pause = ttk.Button(top, text="暂停", command=self.toggle_pause)
+        self.btn_pause.pack(side="right", padx=4)
 
         bar = ttk.Frame(root, padding=(10, 0))
         bar.pack(fill="x")
-        ttk.Button(bar, text="扫描浏览器", command=self.scan_browsers).pack(side="left", padx=2)
-        ttk.Button(bar, text="粘贴导入", command=self.paste_import).pack(side="left", padx=2)
-        ttk.Button(bar, text="添加账号", command=self.add_account).pack(side="left", padx=2)
-        ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left", padx=2)
+        self.btn_scan = ttk.Button(bar, text="扫描浏览器", command=self.scan_browsers)
+        self.btn_scan.pack(side="left", padx=2)
+        self.btn_paste = ttk.Button(bar, text="粘贴导入", command=self.paste_import)
+        self.btn_paste.pack(side="left", padx=2)
+        self.btn_add = ttk.Button(bar, text="添加账号", command=self.add_account)
+        self.btn_add.pack(side="left", padx=2)
+        self.btn_refresh = ttk.Button(bar, text="刷新", command=self.refresh_all)
+        self.btn_refresh.pack(side="left", padx=2)
+        self._toolbar_buttons = [self.btn_scan, self.btn_paste, self.btn_add, self.btn_refresh]
 
         self.canvas = tk.Canvas(root, highlightthickness=0)
         scroll = ttk.Scrollbar(root, orient="vertical", command=self.canvas.yview)
@@ -333,6 +346,13 @@ class App:
             self.start_server_monitor()
 
     # MARK: - 渲染
+
+    def _set_busy(self, on):
+        self._busy = on
+        st = "disabled" if on else "normal"
+        for b in getattr(self, "_toolbar_buttons", []):
+            b.configure(state=st)
+        self.summary.configure(text="处理中…" if on else "%d 个账号启用 · 每 30 秒心跳" % sum(1 for a in self.accounts if a.get("enabled", True)))
 
     def render(self):
         for w in self.frame.winfo_children():
@@ -380,7 +400,7 @@ class App:
         row = ttk.Frame(parent, padding=(6, 5))
         row.pack(fill="x", pady=2)
         state = self.state.get(acc["id"], "待启动")
-        color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00",
+        color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00", "服务忙重试中": "#ef6c00",
                  "今日已满": "#888", "已暂停": "#ef6c00", "启动中": "#ef6c00"}.get(state, "#999")
 
         p = self.profiles.get(acc["id"]) or self.profile_cache.get(acc["id"], {})
@@ -521,7 +541,13 @@ class App:
 
     def tick(self):
         n = sum(1 for a in self.accounts if a.get("enabled", True))
-        self.summary.config(text="%d 个账号启用 · 每 30 秒心跳" % n)
+        if not self._busy:
+            if self.paused:
+                self.summary.config(text="%d 个账号启用 · 已暂停" % n)
+            else:
+                self.summary.config(text="%d 个账号启用 · 每 30 秒心跳" % n)
+        if hasattr(self, "btn_pause"):
+            self.btn_pause.configure(text="继续" if self.paused else "暂停")
         self.root.after(1000, self.tick)
 
     def start_loop(self, acc):
@@ -531,7 +557,7 @@ class App:
         self.events[acc["id"]] = ev
 
         def worker():
-            self.state[acc["id"]] = "待启动"
+            self.state[acc["id"]] = "启动中"
             if len(self.accounts) > 8:
                 try:
                     index = next(i for i, a in enumerate(self.accounts)
@@ -541,6 +567,19 @@ class App:
                     pass
             if ev.is_set():
                 return
+            beats = 0
+            # 先发一记心跳拿到运行状态，资料随后补齐，避免界面长时间停在“待启动”
+            code0, _ = api(acc, "POST", "/afk/heartbeat")
+            if code0 == 200:
+                self.state[acc["id"]] = "运行中"
+                beats = 1
+            elif code0 in (400, 404):
+                c2, _ = api(acc, "POST", "/afk/start", {})
+                if c2 in (200, 409):
+                    self.state[acc["id"]] = "运行中"
+                    beats = 1
+            elif code0 in (401, 403):
+                self.state[acc["id"]] = "凭证失效"
             code, data = api(acc, "GET", "/api/user/me", raw=True)
             if code == 200:
                 user = data.get("user", {}) or {}
@@ -554,12 +593,19 @@ class App:
             if c == 200:
                 self.tenants[acc["id"]] = next(
                     (i for i in d.get("items", []) if i.get("id") == acc["tenantId"]), {})
-            beats = 0
+            c, d = api(acc, "GET", "")
+            if c == 200:
+                self.status[acc["id"]] = d
+            self.root.after(0, self.render)
             ticks = 0
+            busy_wait = 30
             cap_reached = False
             while not ev.is_set():
                 acc_now = next((a for a in self.accounts if a["id"] == acc["id"]), acc)
                 if self.paused or not acc_now.get("enabled", True):
+                    if self.state.get(acc_now["id"]) != "已暂停":
+                        self.state[acc_now["id"]] = "已暂停"
+                        self.root.after(0, self.render)
                     time.sleep(5)
                     continue
                 ticks += 1
@@ -593,16 +639,28 @@ class App:
                     self.state[acc_now["id"]] = "运行中"
 
                 code, _ = api(acc_now, "POST", "/afk/heartbeat")
+                wait = 30
                 if code == 200:
                     self.state[acc_now["id"]] = "运行中"
                     beats += 1
+                    busy_wait = 30
+                elif code == 429:
+                    wait = busy_wait
+                    busy_wait = min(int(busy_wait * 2), 300)
+                    self.state[acc_now["id"]] = "服务忙重试中"
                 elif code in (400, 404):
                     c2, _ = api(acc_now, "POST", "/afk/start", {})
-                    self.state[acc_now["id"]] = "运行中" if c2 in (200, 409) else "启动失败"
+                    if c2 == 429:
+                        wait = busy_wait
+                        busy_wait = min(int(busy_wait * 2), 300)
+                        self.state[acc_now["id"]] = "服务忙重试中"
+                    else:
+                        self.state[acc_now["id"]] = "运行中" if c2 in (200, 409) else "启动失败"
                 elif code in (401, 403):
                     self.state[acc_now["id"]] = "凭证失效"
                 else:
                     self.state[acc_now["id"]] = "重试中"
+                self.root.after(0, self.render)
                 if beats % 10 == 0 and beats:
                     c, d = api(acc_now, "GET", "")
                     if c == 200:
@@ -611,7 +669,7 @@ class App:
                     c, _ = api(acc_now, "POST", "/claim")
                     if c == 200:
                         messagebox.showinfo("Altare AFK", "已自动领取每日奖励")
-                time.sleep(30)
+                time.sleep(wait)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -639,39 +697,96 @@ class App:
 
     def run_extractor(self, args):
         try:
-            r = subprocess.run([sys.executable, CORE] + args, capture_output=True, text=True, timeout=60)
-            return json.loads(r.stdout or "[]")
-        except Exception:
+            if getattr(sys, "frozen", False):
+                r = subprocess.run([sys.executable, EXTRACT_FLAG] + args,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            else:
+                r = subprocess.run([sys.executable, CORE] + args,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            found = json.loads(r.stdout or "[]")
+            if r.returncode != 0:
+                print("extractor failed:", r.returncode, (r.stderr or "")[:500])
+                return []
+            return found if isinstance(found, list) else []
+        except Exception as e:
+            print("extractor error:", e)
             return []
 
     def scan_browsers(self):
-        self.apply_found(self.run_extractor(["--browsers"]), "浏览器扫描")
+        if self._busy:
+            return
+        self._set_busy(True)
+
+        def work():
+            found = self.run_extractor(["--browsers"])
+            self.root.after(0, lambda: self._finish_import(found, "浏览器扫描"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_import(self, found, source):
+        try:
+            self.apply_found(found, source)
+        finally:
+            self._set_busy(False)
 
     def paste_import(self):
         win = tk.Toplevel(self.root)
         win.title("粘贴导入")
         win.geometry("620x400")
         ttk.Label(win, text="粘贴任意包含 Token / Tenant ID 的文本，自动解析：").pack(pady=6)
+
+        def copy_snippet():
+            win.clipboard_clear()
+            win.clipboard_append(CONSOLE_SNIPPET)
+            win.update()
+            messagebox.showinfo("Altare AFK", "控制台命令已复制。去浏览器控制台粘贴回车，再把结果粘回来。", parent=win)
+
+        ttk.Button(win, text="复制控制台命令", command=copy_snippet).pack(pady=2)
         text = tk.Text(win, wrap="word")
         text.pack(fill="both", expand=True, padx=10)
 
-        def go():
-            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
-                f.write(text.get("1.0", "end"))
-                path = f.name
-            found = self.run_extractor(["--text", path])
-            os.unlink(path)
-            win.destroy()
-            self.apply_found(found, "粘贴文本")
+        import_btn = ttk.Button(win, text="一键导入")
+        import_btn.pack(pady=8)
 
-        ttk.Button(win, text="一键导入", command=go).pack(pady=8)
+        def go():
+            if self._busy:
+                return
+            payload = text.get("1.0", "end")
+            win.destroy()
+            self._set_busy(True)
+
+            def work():
+                with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+                    f.write(payload)
+                    path = f.name
+                try:
+                    found = self.run_extractor(["--text", path])
+                finally:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.root.after(0, lambda: self._finish_import(found, "粘贴文本"))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        import_btn.configure(command=go)
 
     def add_account(self):
+        if self._busy:
+            return
         token = simpledialog.askstring("添加账号", "Token:", parent=self.root)
         if not token:
             return
         tenant = simpledialog.askstring("添加账号", "Tenant ID（可留空自动反查）:", parent=self.root) or ""
-        self.apply_found([{"label": "", "token": token.strip(), "tenantId": tenant.strip()}], "手动添加")
+        item = {"label": "", "token": token.strip(), "tenantId": tenant.strip()}
+        self._set_busy(True)
+        # Tenant 为空时 apply_found 会联网反查，放到后台再回界面线程应用
+        def work():
+            if not item["tenantId"]:
+                item["tenantId"] = (discover_tenants(item["token"]) or [""])[0]
+            self.root.after(0, lambda: self._finish_import([item], "手动添加"))
+        threading.Thread(target=work, daemon=True).start()
 
     def remove(self, acc):
         if acc in self.accounts:
@@ -693,7 +808,13 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def refresh_all(self):
-        for acc in self.accounts:
+        if self._busy:
+            return
+        self._set_busy(True)
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self):
+        for acc in list(self.accounts):
             c, d = api(acc, "GET", "")
             if c == 200:
                 self.status[acc["id"]] = d
@@ -710,11 +831,19 @@ class App:
             if c == 200:
                 self.tenants[acc["id"]] = next(
                     (i for i in d.get("items", []) if i.get("id") == acc["tenantId"]), {})
-        self.render()
+
+        def done():
+            self.render()
+            self._set_busy(False)
+
+        self.root.after(0, done)
 
     def toggle_pause(self):
         self.paused = not self.paused
-        messagebox.showinfo("Altare AFK", "已暂停" if self.paused else "已继续")
+        if hasattr(self, "btn_pause"):
+            self.btn_pause.configure(text="继续" if self.paused else "暂停")
+        self.tick()
+        self.render()
 
     def open_settings(self):
         win = tk.Toplevel(self.root)
@@ -738,7 +867,28 @@ class App:
         ttk.Button(win, text="保存", command=save).pack(pady=12)
 
 
+def _run_embedded_extractor(argv):
+    import importlib.util
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, "core", "extract_accounts.py")
+    if not os.path.exists(path):
+        path = os.path.join(base, "extract_accounts.py")
+    spec = importlib.util.spec_from_file_location("extract_accounts", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["extract_accounts"] = mod
+    spec.loader.exec_module(mod)
+    old = sys.argv
+    sys.argv = argv
+    try:
+        mod.main()
+    finally:
+        sys.argv = old
+
+
 if __name__ == "__main__":
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    if getattr(sys, "frozen", False) and len(sys.argv) > 1 and sys.argv[1] == EXTRACT_FLAG:
+        _run_embedded_extractor([sys.argv[0]] + sys.argv[2:])
+    else:
+        root = tk.Tk()
+        App(root)
+        root.mainloop()
